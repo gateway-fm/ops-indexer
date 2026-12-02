@@ -108,7 +108,8 @@ ANDed with the remaining filters. A destination interval is half open at
 `(block, transaction_index)` precision; it is never rounded to a block. A
 creation requires a NULL transaction destination and matches its full
 `(hash, block, index)` key. A single transaction hash
-can be combined with these filters. Exact block selectors and a known indexed
+can be combined with these filters, and `transaction_hashes` restricts a
+transaction list or count to a set of at most 4,096 hashes. Exact block selectors and a known indexed
 parent hash narrow the block scope by intersection before retention checks;
 the parent lookup uses the same read snapshot. Contradictory selectors match
 nothing. An unknown hash does not establish coverage or turn missing history
@@ -207,6 +208,11 @@ PostgreSQL paging contract; no replacement paging service supplies their data.
 | Batch parents | 256 |
 | Each child family per parent | 20,000, also subject to global rows/bytes |
 | Exact counterparties | 4,096 |
+
+Hash, address and token filters on transactions and token transfers run in the
+SQL query, so the scanned-row budget counts rows that already match them. A
+transaction `any_party` filter also passes contract creations to the exact
+created-contract check, because that address is resolved per row.
 
 A parent consumes one global result row, so one batch parent cannot carry
 20,000 child rows in addition to itself. Excessive batch children produce

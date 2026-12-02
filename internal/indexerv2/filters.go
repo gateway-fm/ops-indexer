@@ -73,6 +73,9 @@ func validateTx(f *pb.TransactionFilter) error {
 	if f.TransactionHash != nil && len(f.TransactionHash) != 32 {
 		return invalid("INVALID_FILTER")
 	}
+	if e := hashes(f.TransactionHashes); e != nil {
+		return e
+	}
 	if f.TransactionTypes != nil && len(f.TransactionTypes.Types) > maxSet {
 		return invalid("FILTER_SET_TOO_LARGE")
 	}
@@ -105,6 +108,57 @@ func validateRange(b *pb.BlockRange, t *pb.TimeRange) error {
 func positionLess(a, b *pb.TransactionPosition) bool {
 	return a.BlockNumber < b.BlockNumber || a.BlockNumber == b.BlockNumber && a.TransactionIndex < b.TransactionIndex
 }
+
+// sqlArgs collects SQL parameters as @n@ placeholders for snapshot.scan.
+type sqlArgs struct {
+	conditions []string
+	args       []any
+}
+
+func (w *sqlArgs) add(v any) string {
+	w.args = append(w.args, v)
+	return fmt.Sprintf("@%d@", len(w.args))
+}
+func (w *sqlArgs) where() (string, []any) { return strings.Join(w.conditions, " AND "), w.args }
+
+// Addresses are stored lowercase (migration 005), the form hexString writes.
+func addressTexts(s *pb.AddressSet) []string {
+	out := make([]string, 0, len(s.Addresses))
+	for _, a := range s.Addresses {
+		out = append(out, hexString(a))
+	}
+	return out
+}
+
+// txSourceWhere pushes exact hash and address predicates into SQL, so a hash
+// set is an index lookup and the scan budget counts matching rows, not every
+// raw row a sparse filter walks. A creation's contract address is a correlated
+// lookup, so any_party admits every creation. matchesTx still decides every
+// returned row exactly; SQL only narrows.
+func txSourceWhere(f *pb.TransactionFilter) (string, []any) {
+	w := &sqlArgs{}
+	if h := f.GetTransactionHash(); h != nil {
+		w.conditions = append(w.conditions, "r.hash="+w.add(hexString(h)))
+	}
+	if s := f.GetTransactionHashes(); s != nil {
+		hs := make([]string, 0, len(s.Hashes))
+		for _, h := range s.Hashes {
+			hs = append(hs, hexString(h))
+		}
+		w.conditions = append(w.conditions, "r.hash=ANY("+w.add(hs)+"::text[])")
+	}
+	if s := f.GetAnyParty(); s != nil {
+		p := w.add(addressTexts(s))
+		w.conditions = append(w.conditions, "(r.from_address=ANY("+p+"::text[]) OR r.to_address=ANY("+p+"::text[]) OR r.to_address IS NULL)")
+	}
+	if s := f.GetFrom(); s != nil {
+		w.conditions = append(w.conditions, "r.from_address=ANY("+w.add(addressTexts(s))+"::text[])")
+	}
+	if s := f.GetTo(); s != nil {
+		w.conditions = append(w.conditions, "r.to_address=ANY("+w.add(addressTexts(s))+"::text[])")
+	}
+	return w.where()
+}
 func matchesTx(f *pb.TransactionFilter, t *pb.Transaction) bool {
 	if f == nil {
 		return true
@@ -113,6 +167,9 @@ func matchesTx(f *pb.TransactionFilter, t *pb.Transaction) bool {
 		return false
 	}
 	if f.TransactionHash != nil && !bytes.Equal(f.TransactionHash, t.Key.Hash) {
+		return false
+	}
+	if !hashMatch(f.TransactionHashes, t.Key.Hash) {
 		return false
 	}
 	if s := f.TransactionTypes; s != nil {
@@ -210,17 +267,30 @@ func transferTokenKind(kind pb.TokenKind) string {
 
 // List and Count narrow the same source population before seek/scan budgets.
 // The matching guard also checks the typed field on every returned fact.
+// transferSourceWhere pushes exact predicates into SQL; matchesTransfer
+// still decides every returned row.
 func transferSourceWhere(f *pb.TransferFilter) (string, []any) {
-	conditions, args := []string{}, []any{}
+	w := &sqlArgs{}
+	if s := f.GetAnyParty(); s != nil {
+		p := w.add(addressTexts(s))
+		w.conditions = append(w.conditions, "(r.from_address=ANY("+p+"::text[]) OR r.to_address=ANY("+p+"::text[]))")
+	}
+	if s := f.GetFrom(); s != nil {
+		w.conditions = append(w.conditions, "r.from_address=ANY("+w.add(addressTexts(s))+"::text[])")
+	}
+	if s := f.GetTo(); s != nil {
+		w.conditions = append(w.conditions, "r.to_address=ANY("+w.add(addressTexts(s))+"::text[])")
+	}
+	if s := f.GetTokens(); s != nil {
+		w.conditions = append(w.conditions, "r.token_address=ANY("+w.add(addressTexts(s))+"::text[])")
+	}
 	if f.GetTransactionHash() != nil {
-		args = append(args, hexString(f.GetTransactionHash()))
-		conditions = append(conditions, fmt.Sprintf("r.tx_hash=@%d@", len(args)))
+		w.conditions = append(w.conditions, "r.tx_hash="+w.add(hexString(f.GetTransactionHash())))
 	}
 	if f != nil && f.TokenKind != nil {
-		args = append(args, transferTokenKind(*f.TokenKind))
-		conditions = append(conditions, fmt.Sprintf("r.token_type=@%d@", len(args)))
+		w.conditions = append(w.conditions, "r.token_type="+w.add(transferTokenKind(*f.TokenKind)))
 	}
-	return strings.Join(conditions, " AND "), args
+	return w.where()
 }
 func matchesTransfer(f *pb.TransferFilter, r *pb.TokenTransfer) bool {
 	if f == nil {

@@ -33,10 +33,7 @@ func (s *Service) CountTransactions(ctx context.Context, r *pb.CountTransactions
 		return nil, e
 	}
 	q := query{family: "transactions", blocks: r.GetFilter().GetBlockRange(), times: r.GetFilter().GetTimeRange(), match: func(m proto.Message) bool { return matchesTx(r.Filter, m.(*pb.Transaction)) }}
-	if h := r.GetFilter().GetTransactionHash(); h != nil {
-		q.where = "r.hash=@1@"
-		q.args = []any{hexString(h)}
-	}
+	q.where, q.args = txSourceWhere(r.GetFilter())
 	return s.count(ctx, r, r.Read, q)
 }
 func (s *Service) CountLogs(ctx context.Context, r *pb.CountLogsRequest) (*pb.CountResponse, error) {
