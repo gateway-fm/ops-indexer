@@ -386,7 +386,7 @@ func TestEveryV2MethodIsGuardedBeforeDecode(t *testing.T) {
 	s := New()
 	registered := &capturedService{}
 	s.Register(registered, &wireOnlyFixture{})
-	if len(registered.desc.Methods) != 20 {
+	if len(registered.desc.Methods) != 21 {
 		t.Fatalf("unexpected V2 surface: %d methods", len(registered.desc.Methods))
 	}
 	for _, method := range registered.desc.Methods {
