@@ -82,6 +82,9 @@ message TransactionFilter {
   TransactionTypeSet transaction_types = 6;
   optional bytes transaction_hash = 7;
   DestinationPredicates destinations = 8;
+  // Matches only these transaction hashes (at most 4096). Present and empty
+  // matches nothing. ANDed with every other filter, like the fields above.
+  HashSet transaction_hashes = 9;
 }
 message LogFilter {
   AddressSet addresses = 1;

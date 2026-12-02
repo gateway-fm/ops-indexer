@@ -56,10 +56,7 @@ func (s *Service) ListTransactions(ctx context.Context, r *pb.ListTransactionsRe
 	defer v.close()
 	q := query{family: "transactions", page: r.Page, blocks: r.GetFilter().GetBlockRange(), times: r.GetFilter().GetTimeRange(), consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}
 	q.match = func(m proto.Message) bool { return matchesTx(r.Filter, m.(*pb.Transaction)) }
-	if h := r.GetFilter().GetTransactionHash(); h != nil {
-		q.where = "r.hash=@1@"
-		q.args = []any{hexString(h)}
-	}
+	q.where, q.args = txSourceWhere(r.GetFilter())
 	rows, p, e := v.scan(q, false)
 	if e != nil {
 		return nil, e

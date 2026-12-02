@@ -307,12 +307,14 @@ func TestV2Contract(t *testing.T) {
 	t.Run("zero_match_scan_budget_advances", func(t *testing.T) {
 		ctx := reset(t)
 		_, e := h.pool.Exec(ctx, `TRUNCATE transactions;
-INSERT INTO transactions(hash,block_number,tx_index,from_address,to_address,value,gas_used,gas_price,status)
-SELECT '0x'||lpad(to_hex(100000+n),64,'0'),5,n,'0xaaa0000000000000000000000000000000000001',CASE WHEN n=0 THEN '0xccc0000000000000000000000000000000000003' ELSE '0xbbb0000000000000000000000000000000000002' END,1,1,1,1 FROM generate_series(0,20000) n`)
+INSERT INTO transactions(hash,block_number,tx_index,from_address,to_address,value,gas_used,gas_price,status,tx_type)
+SELECT '0x'||lpad(to_hex(100000+n),64,'0'),5,n,'0xaaa0000000000000000000000000000000000001',CASE WHEN n=0 THEN '0xccc0000000000000000000000000000000000003' ELSE '0xbbb0000000000000000000000000000000000002' END,1,1,1,1,CASE WHEN n=0 THEN 2 ELSE 0 END FROM generate_series(0,20000) n`)
 		if e != nil {
 			t.Fatal(e)
 		}
-		f := &indexerv2.TransactionFilter{To: &indexerv2.AddressSet{Addresses: [][]byte{v2Address("ccc0000000000000000000000000000000000003")}}}
+		// The transaction type is checked per row, after the SQL scan, so the
+		// non-matching rows spend the scan budget.
+		f := &indexerv2.TransactionFilter{TransactionTypes: &indexerv2.TransactionTypeSet{Types: []uint32{2}}}
 		p, e := client.ListTransactions(ctx, &indexerv2.ListTransactionsRequest{Filter: f})
 		if e != nil {
 			t.Fatal(e)
@@ -326,6 +328,16 @@ SELECT '0x'||lpad(to_hex(100000+n),64,'0'),5,n,'0xaaa000000000000000000000000000
 		}
 		if len(q.Transactions) != 1 || q.Transactions[0].Key.TransactionIndex != 0 || q.Page.GetNextStartAfter() != nil {
 			t.Fatalf("scan continuation rescanned or skipped: %v", q)
+		}
+		// An address filter runs in the SQL query, so the same sparse match
+		// is found without spending the budget on the other rows.
+		to := &indexerv2.TransactionFilter{To: &indexerv2.AddressSet{Addresses: [][]byte{v2Address("ccc0000000000000000000000000000000000003")}}}
+		r, e := client.ListTransactions(ctx, &indexerv2.ListTransactionsRequest{Filter: to})
+		if e != nil {
+			t.Fatal(e)
+		}
+		if len(r.Transactions) != 1 || r.Transactions[0].Key.TransactionIndex != 0 || r.Page.GetNextStartAfter() != nil {
+			t.Fatalf("address filter did not run in SQL: %v", r)
 		}
 	})
 	t.Run("counterparties_only_top_level_creation_and_block_match", func(t *testing.T) {

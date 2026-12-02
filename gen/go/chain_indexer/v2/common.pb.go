@@ -1842,8 +1842,11 @@ type TransactionFilter struct {
 	TransactionTypes *TransactionTypeSet    `protobuf:"bytes,6,opt,name=transaction_types,json=transactionTypes,proto3" json:"transaction_types,omitempty"`
 	TransactionHash  []byte                 `protobuf:"bytes,7,opt,name=transaction_hash,json=transactionHash,proto3,oneof" json:"transaction_hash,omitempty"`
 	Destinations     *DestinationPredicates `protobuf:"bytes,8,opt,name=destinations,proto3" json:"destinations,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Matches only these transaction hashes (at most 4096). Present and empty
+	// matches nothing. ANDed with every other filter, like the fields above.
+	TransactionHashes *HashSet `protobuf:"bytes,9,opt,name=transaction_hashes,json=transactionHashes,proto3" json:"transaction_hashes,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *TransactionFilter) Reset() {
@@ -1928,6 +1931,13 @@ func (x *TransactionFilter) GetTransactionHash() []byte {
 func (x *TransactionFilter) GetDestinations() *DestinationPredicates {
 	if x != nil {
 		return x.Destinations
+	}
+	return nil
+}
+
+func (x *TransactionFilter) GetTransactionHashes() *HashSet {
+	if x != nil {
+		return x.TransactionHashes
 	}
 	return nil
 }
@@ -2307,7 +2317,7 @@ const file_chain_indexer_v2_common_proto_rawDesc = "" +
 	"\vtransaction\x18\x01 \x01(\v2 .chain_indexer.v2.TransactionKeyR\vtransaction\"\x9b\x01\n" +
 	"\x15DestinationPredicates\x12C\n" +
 	"\tintervals\x18\x01 \x03(\v2%.chain_indexer.v2.DestinationIntervalR\tintervals\x12=\n" +
-	"\tcreations\x18\x02 \x03(\v2\x1f.chain_indexer.v2.ExactCreationR\tcreations\"\x8e\x04\n" +
+	"\tcreations\x18\x02 \x03(\v2\x1f.chain_indexer.v2.ExactCreationR\tcreations\"\xd8\x04\n" +
 	"\x11TransactionFilter\x129\n" +
 	"\tany_party\x18\x01 \x01(\v2\x1c.chain_indexer.v2.AddressSetR\banyParty\x120\n" +
 	"\x04from\x18\x02 \x01(\v2\x1c.chain_indexer.v2.AddressSetR\x04from\x12,\n" +
@@ -2318,7 +2328,8 @@ const file_chain_indexer_v2_common_proto_rawDesc = "" +
 	"time_range\x18\x05 \x01(\v2\x1b.chain_indexer.v2.TimeRangeR\ttimeRange\x12Q\n" +
 	"\x11transaction_types\x18\x06 \x01(\v2$.chain_indexer.v2.TransactionTypeSetR\x10transactionTypes\x12.\n" +
 	"\x10transaction_hash\x18\a \x01(\fH\x00R\x0ftransactionHash\x88\x01\x01\x12K\n" +
-	"\fdestinations\x18\b \x01(\v2'.chain_indexer.v2.DestinationPredicatesR\fdestinationsB\x13\n" +
+	"\fdestinations\x18\b \x01(\v2'.chain_indexer.v2.DestinationPredicatesR\fdestinations\x12H\n" +
+	"\x12transaction_hashes\x18\t \x01(\v2\x19.chain_indexer.v2.HashSetR\x11transactionHashesB\x13\n" +
 	"\x11_transaction_hash\"\xd0\x03\n" +
 	"\tLogFilter\x12:\n" +
 	"\taddresses\x18\x01 \x01(\v2\x1c.chain_indexer.v2.AddressSetR\taddresses\x121\n" +
@@ -2468,25 +2479,26 @@ var file_chain_indexer_v2_common_proto_depIdxs = []int32{
 	11, // 28: chain_indexer.v2.TransactionFilter.time_range:type_name -> chain_indexer.v2.TimeRange
 	9,  // 29: chain_indexer.v2.TransactionFilter.transaction_types:type_name -> chain_indexer.v2.TransactionTypeSet
 	30, // 30: chain_indexer.v2.TransactionFilter.destinations:type_name -> chain_indexer.v2.DestinationPredicates
-	7,  // 31: chain_indexer.v2.LogFilter.addresses:type_name -> chain_indexer.v2.AddressSet
-	8,  // 32: chain_indexer.v2.LogFilter.topic0:type_name -> chain_indexer.v2.HashSet
-	8,  // 33: chain_indexer.v2.LogFilter.topic1:type_name -> chain_indexer.v2.HashSet
-	8,  // 34: chain_indexer.v2.LogFilter.topic2:type_name -> chain_indexer.v2.HashSet
-	8,  // 35: chain_indexer.v2.LogFilter.topic3:type_name -> chain_indexer.v2.HashSet
-	10, // 36: chain_indexer.v2.LogFilter.block_range:type_name -> chain_indexer.v2.BlockRange
-	7,  // 37: chain_indexer.v2.TransferFilter.any_party:type_name -> chain_indexer.v2.AddressSet
-	7,  // 38: chain_indexer.v2.TransferFilter.from:type_name -> chain_indexer.v2.AddressSet
-	7,  // 39: chain_indexer.v2.TransferFilter.to:type_name -> chain_indexer.v2.AddressSet
-	7,  // 40: chain_indexer.v2.TransferFilter.tokens:type_name -> chain_indexer.v2.AddressSet
-	10, // 41: chain_indexer.v2.TransferFilter.block_range:type_name -> chain_indexer.v2.BlockRange
-	5,  // 42: chain_indexer.v2.TransferFilter.token_kind:type_name -> chain_indexer.v2.TokenKind
-	7,  // 43: chain_indexer.v2.InternalFilter.any_party:type_name -> chain_indexer.v2.AddressSet
-	10, // 44: chain_indexer.v2.InternalFilter.block_range:type_name -> chain_indexer.v2.BlockRange
-	45, // [45:45] is the sub-list for method output_type
-	45, // [45:45] is the sub-list for method input_type
-	45, // [45:45] is the sub-list for extension type_name
-	45, // [45:45] is the sub-list for extension extendee
-	0,  // [0:45] is the sub-list for field type_name
+	8,  // 31: chain_indexer.v2.TransactionFilter.transaction_hashes:type_name -> chain_indexer.v2.HashSet
+	7,  // 32: chain_indexer.v2.LogFilter.addresses:type_name -> chain_indexer.v2.AddressSet
+	8,  // 33: chain_indexer.v2.LogFilter.topic0:type_name -> chain_indexer.v2.HashSet
+	8,  // 34: chain_indexer.v2.LogFilter.topic1:type_name -> chain_indexer.v2.HashSet
+	8,  // 35: chain_indexer.v2.LogFilter.topic2:type_name -> chain_indexer.v2.HashSet
+	8,  // 36: chain_indexer.v2.LogFilter.topic3:type_name -> chain_indexer.v2.HashSet
+	10, // 37: chain_indexer.v2.LogFilter.block_range:type_name -> chain_indexer.v2.BlockRange
+	7,  // 38: chain_indexer.v2.TransferFilter.any_party:type_name -> chain_indexer.v2.AddressSet
+	7,  // 39: chain_indexer.v2.TransferFilter.from:type_name -> chain_indexer.v2.AddressSet
+	7,  // 40: chain_indexer.v2.TransferFilter.to:type_name -> chain_indexer.v2.AddressSet
+	7,  // 41: chain_indexer.v2.TransferFilter.tokens:type_name -> chain_indexer.v2.AddressSet
+	10, // 42: chain_indexer.v2.TransferFilter.block_range:type_name -> chain_indexer.v2.BlockRange
+	5,  // 43: chain_indexer.v2.TransferFilter.token_kind:type_name -> chain_indexer.v2.TokenKind
+	7,  // 44: chain_indexer.v2.InternalFilter.any_party:type_name -> chain_indexer.v2.AddressSet
+	10, // 45: chain_indexer.v2.InternalFilter.block_range:type_name -> chain_indexer.v2.BlockRange
+	46, // [46:46] is the sub-list for method output_type
+	46, // [46:46] is the sub-list for method input_type
+	46, // [46:46] is the sub-list for extension type_name
+	46, // [46:46] is the sub-list for extension extendee
+	0,  // [0:46] is the sub-list for field type_name
 }
 
 func init() { file_chain_indexer_v2_common_proto_init() }
