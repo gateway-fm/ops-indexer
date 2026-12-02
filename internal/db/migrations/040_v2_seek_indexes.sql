@@ -33,6 +33,18 @@ CREATE INDEX IF NOT EXISTS idx_v2_contract_creation
 -- unique (block_number,log_index) keys established by migration013.
 
 ---- create above / drop below ----
+
+-- Each down runs in its own transaction, so a rollback past an unfinished stats backfill is refused here, at the
+-- newest migration's down, before any down drops what the backfill needs (028's down repeats the check). A newer
+-- migration takes this guard into its own down.
+DO $guard$
+BEGIN
+    IF EXISTS (SELECT 1 FROM stats_backfill WHERE completed_at IS NULL) OR EXISTS (SELECT 1 FROM stats_backfill_balance_keys) THEN
+        RAISE EXCEPTION 'schema rollback: the stats backfill has not finished (stats_backfill.completed_at is NULL, or balances it touched are still to be read: stats_backfill_balance_keys has rows), and the downs would drop its state, its span in progress and its balance keys. Let the backfill finish on this release and roll back then, or restore the pre-upgrade backup.';
+    END IF;
+END
+$guard$;
+
 SET LOCAL lock_timeout = '1s';
 DROP INDEX IF EXISTS idx_v2_contract_creation;
 DROP INDEX IF EXISTS idx_v2_holders_seek;
