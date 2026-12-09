@@ -265,6 +265,49 @@ func TestV2Contract(t *testing.T) {
 			t.Fatalf("interval/count mismatch: %v %v", p, c)
 		}
 	})
+	t.Run("transaction_match_any_list_and_count", func(t *testing.T) {
+		ctx := reset(t)
+		// Blocks 1–3 exercise sender, recipient and hash branches. The
+		// hash of the first row overlaps the sender branch. Block 4 also
+		// matches but is outside the requested range.
+		_, err := h.pool.Exec(ctx, `UPDATE transactions SET
+ from_address=CASE WHEN block_number IN (1,4) THEN '0x'||repeat('11',20) ELSE '0x'||repeat('22',20) END,
+ to_address=CASE WHEN block_number=2 THEN '0x'||repeat('11',20) ELSE '0x'||repeat('33',20) END`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		address := &indexerv2.AddressSet{Addresses: [][]byte{v2Address(strings.Repeat("11", 20))}}
+		f := &indexerv2.TransactionFilter{
+			BlockRange: &indexerv2.BlockRange{ToBlock: ptrV2(uint64(3))},
+			MatchAny: &indexerv2.TransactionMatchAny{
+				From: address, To: address,
+				TransactionHashes: &indexerv2.HashSet{Hashes: [][]byte{v2Hash(0x1001), v2Hash(0x1003)}},
+			},
+		}
+		for _, tc := range []struct {
+			name   string
+			filter *indexerv2.TransactionFilter
+			want   uint64
+		}{
+			{"union", f, 3},
+			{"existing predicates are ANDed", &indexerv2.TransactionFilter{From: address, MatchAny: f.MatchAny, BlockRange: f.BlockRange}, 1},
+			{"empty union", &indexerv2.TransactionFilter{MatchAny: &indexerv2.TransactionMatchAny{}}, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				list, err := client.ListTransactions(ctx, &indexerv2.ListTransactionsRequest{Filter: tc.filter})
+				if err != nil {
+					t.Fatal(err)
+				}
+				count, err := client.CountTransactions(ctx, &indexerv2.CountTransactionsRequest{Filter: tc.filter, Read: v2Resume(list.GetPage())})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if count.GetCount() != tc.want || uint64(len(list.GetTransactions())) != tc.want {
+					t.Fatalf("got count=%d list=%d want %d", count.GetCount(), len(list.GetTransactions()), tc.want)
+				}
+			})
+		}
+	})
 	t.Run("ordered_batch_and_null_parent_facts", func(t *testing.T) {
 		ctx := reset(t)
 		p, e := client.BatchGetTransactions(ctx, &indexerv2.BatchGetTransactionsRequest{Hashes: [][]byte{v2Hash(0x1002), v2Hash(0x1001)}})

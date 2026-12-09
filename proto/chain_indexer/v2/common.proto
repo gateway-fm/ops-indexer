@@ -73,6 +73,13 @@ message ExactCreation { TransactionKey transaction = 1; }
 // Presence matters: present with no predicates matches nothing. Intervals and
 // creations are ORed together; this union is ANDed with all other filters.
 message DestinationPredicates { repeated DestinationInterval intervals = 1; repeated ExactCreation creations = 2; }
+// Match the sender, the recipient, or the transaction hash. A present
+// selector with no matching entries matches nothing.
+message TransactionMatchAny {
+  AddressSet from = 1;
+  AddressSet to = 2;
+  HashSet transaction_hashes = 3;
+}
 message TransactionFilter {
   AddressSet any_party = 1;
   AddressSet from = 2;
@@ -85,6 +92,8 @@ message TransactionFilter {
   // Matches only these transaction hashes (at most 4096). Present and empty
   // matches nothing. ANDed with every other filter, like the fields above.
   HashSet transaction_hashes = 9;
+  // ANDed with the fields above. The three alternatives inside it use OR.
+  TransactionMatchAny match_any = 10;
 }
 message LogFilter {
   AddressSet addresses = 1;

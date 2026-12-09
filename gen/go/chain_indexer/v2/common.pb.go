@@ -1832,6 +1832,68 @@ func (x *DestinationPredicates) GetCreations() []*ExactCreation {
 	return nil
 }
 
+// Match the sender, the recipient, or the transaction hash. A present
+// selector with no matching entries matches nothing.
+type TransactionMatchAny struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	From              *AddressSet            `protobuf:"bytes,1,opt,name=from,proto3" json:"from,omitempty"`
+	To                *AddressSet            `protobuf:"bytes,2,opt,name=to,proto3" json:"to,omitempty"`
+	TransactionHashes *HashSet               `protobuf:"bytes,3,opt,name=transaction_hashes,json=transactionHashes,proto3" json:"transaction_hashes,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *TransactionMatchAny) Reset() {
+	*x = TransactionMatchAny{}
+	mi := &file_chain_indexer_v2_common_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TransactionMatchAny) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TransactionMatchAny) ProtoMessage() {}
+
+func (x *TransactionMatchAny) ProtoReflect() protoreflect.Message {
+	mi := &file_chain_indexer_v2_common_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TransactionMatchAny.ProtoReflect.Descriptor instead.
+func (*TransactionMatchAny) Descriptor() ([]byte, []int) {
+	return file_chain_indexer_v2_common_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *TransactionMatchAny) GetFrom() *AddressSet {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+func (x *TransactionMatchAny) GetTo() *AddressSet {
+	if x != nil {
+		return x.To
+	}
+	return nil
+}
+
+func (x *TransactionMatchAny) GetTransactionHashes() *HashSet {
+	if x != nil {
+		return x.TransactionHashes
+	}
+	return nil
+}
+
 type TransactionFilter struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	AnyParty         *AddressSet            `protobuf:"bytes,1,opt,name=any_party,json=anyParty,proto3" json:"any_party,omitempty"`
@@ -1845,13 +1907,15 @@ type TransactionFilter struct {
 	// Matches only these transaction hashes (at most 4096). Present and empty
 	// matches nothing. ANDed with every other filter, like the fields above.
 	TransactionHashes *HashSet `protobuf:"bytes,9,opt,name=transaction_hashes,json=transactionHashes,proto3" json:"transaction_hashes,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// ANDed with the fields above. The three alternatives inside it use OR.
+	MatchAny      *TransactionMatchAny `protobuf:"bytes,10,opt,name=match_any,json=matchAny,proto3" json:"match_any,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TransactionFilter) Reset() {
 	*x = TransactionFilter{}
-	mi := &file_chain_indexer_v2_common_proto_msgTypes[25]
+	mi := &file_chain_indexer_v2_common_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1863,7 +1927,7 @@ func (x *TransactionFilter) String() string {
 func (*TransactionFilter) ProtoMessage() {}
 
 func (x *TransactionFilter) ProtoReflect() protoreflect.Message {
-	mi := &file_chain_indexer_v2_common_proto_msgTypes[25]
+	mi := &file_chain_indexer_v2_common_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1876,7 +1940,7 @@ func (x *TransactionFilter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TransactionFilter.ProtoReflect.Descriptor instead.
 func (*TransactionFilter) Descriptor() ([]byte, []int) {
-	return file_chain_indexer_v2_common_proto_rawDescGZIP(), []int{25}
+	return file_chain_indexer_v2_common_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *TransactionFilter) GetAnyParty() *AddressSet {
@@ -1942,6 +2006,13 @@ func (x *TransactionFilter) GetTransactionHashes() *HashSet {
 	return nil
 }
 
+func (x *TransactionFilter) GetMatchAny() *TransactionMatchAny {
+	if x != nil {
+		return x.MatchAny
+	}
+	return nil
+}
+
 type LogFilter struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	Addresses       *AddressSet            `protobuf:"bytes,1,opt,name=addresses,proto3" json:"addresses,omitempty"`
@@ -1958,7 +2029,7 @@ type LogFilter struct {
 
 func (x *LogFilter) Reset() {
 	*x = LogFilter{}
-	mi := &file_chain_indexer_v2_common_proto_msgTypes[26]
+	mi := &file_chain_indexer_v2_common_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1970,7 +2041,7 @@ func (x *LogFilter) String() string {
 func (*LogFilter) ProtoMessage() {}
 
 func (x *LogFilter) ProtoReflect() protoreflect.Message {
-	mi := &file_chain_indexer_v2_common_proto_msgTypes[26]
+	mi := &file_chain_indexer_v2_common_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1983,7 +2054,7 @@ func (x *LogFilter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LogFilter.ProtoReflect.Descriptor instead.
 func (*LogFilter) Descriptor() ([]byte, []int) {
-	return file_chain_indexer_v2_common_proto_rawDescGZIP(), []int{26}
+	return file_chain_indexer_v2_common_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *LogFilter) GetAddresses() *AddressSet {
@@ -2059,7 +2130,7 @@ type TransferFilter struct {
 
 func (x *TransferFilter) Reset() {
 	*x = TransferFilter{}
-	mi := &file_chain_indexer_v2_common_proto_msgTypes[27]
+	mi := &file_chain_indexer_v2_common_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2071,7 +2142,7 @@ func (x *TransferFilter) String() string {
 func (*TransferFilter) ProtoMessage() {}
 
 func (x *TransferFilter) ProtoReflect() protoreflect.Message {
-	mi := &file_chain_indexer_v2_common_proto_msgTypes[27]
+	mi := &file_chain_indexer_v2_common_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2084,7 +2155,7 @@ func (x *TransferFilter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TransferFilter.ProtoReflect.Descriptor instead.
 func (*TransferFilter) Descriptor() ([]byte, []int) {
-	return file_chain_indexer_v2_common_proto_rawDescGZIP(), []int{27}
+	return file_chain_indexer_v2_common_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *TransferFilter) GetAnyParty() *AddressSet {
@@ -2155,7 +2226,7 @@ type InternalFilter struct {
 
 func (x *InternalFilter) Reset() {
 	*x = InternalFilter{}
-	mi := &file_chain_indexer_v2_common_proto_msgTypes[28]
+	mi := &file_chain_indexer_v2_common_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2167,7 +2238,7 @@ func (x *InternalFilter) String() string {
 func (*InternalFilter) ProtoMessage() {}
 
 func (x *InternalFilter) ProtoReflect() protoreflect.Message {
-	mi := &file_chain_indexer_v2_common_proto_msgTypes[28]
+	mi := &file_chain_indexer_v2_common_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2180,7 +2251,7 @@ func (x *InternalFilter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InternalFilter.ProtoReflect.Descriptor instead.
 func (*InternalFilter) Descriptor() ([]byte, []int) {
-	return file_chain_indexer_v2_common_proto_rawDescGZIP(), []int{28}
+	return file_chain_indexer_v2_common_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *InternalFilter) GetAnyParty() *AddressSet {
@@ -2317,7 +2388,11 @@ const file_chain_indexer_v2_common_proto_rawDesc = "" +
 	"\vtransaction\x18\x01 \x01(\v2 .chain_indexer.v2.TransactionKeyR\vtransaction\"\x9b\x01\n" +
 	"\x15DestinationPredicates\x12C\n" +
 	"\tintervals\x18\x01 \x03(\v2%.chain_indexer.v2.DestinationIntervalR\tintervals\x12=\n" +
-	"\tcreations\x18\x02 \x03(\v2\x1f.chain_indexer.v2.ExactCreationR\tcreations\"\xd8\x04\n" +
+	"\tcreations\x18\x02 \x03(\v2\x1f.chain_indexer.v2.ExactCreationR\tcreations\"\xbf\x01\n" +
+	"\x13TransactionMatchAny\x120\n" +
+	"\x04from\x18\x01 \x01(\v2\x1c.chain_indexer.v2.AddressSetR\x04from\x12,\n" +
+	"\x02to\x18\x02 \x01(\v2\x1c.chain_indexer.v2.AddressSetR\x02to\x12H\n" +
+	"\x12transaction_hashes\x18\x03 \x01(\v2\x19.chain_indexer.v2.HashSetR\x11transactionHashes\"\x9c\x05\n" +
 	"\x11TransactionFilter\x129\n" +
 	"\tany_party\x18\x01 \x01(\v2\x1c.chain_indexer.v2.AddressSetR\banyParty\x120\n" +
 	"\x04from\x18\x02 \x01(\v2\x1c.chain_indexer.v2.AddressSetR\x04from\x12,\n" +
@@ -2329,7 +2404,9 @@ const file_chain_indexer_v2_common_proto_rawDesc = "" +
 	"\x11transaction_types\x18\x06 \x01(\v2$.chain_indexer.v2.TransactionTypeSetR\x10transactionTypes\x12.\n" +
 	"\x10transaction_hash\x18\a \x01(\fH\x00R\x0ftransactionHash\x88\x01\x01\x12K\n" +
 	"\fdestinations\x18\b \x01(\v2'.chain_indexer.v2.DestinationPredicatesR\fdestinations\x12H\n" +
-	"\x12transaction_hashes\x18\t \x01(\v2\x19.chain_indexer.v2.HashSetR\x11transactionHashesB\x13\n" +
+	"\x12transaction_hashes\x18\t \x01(\v2\x19.chain_indexer.v2.HashSetR\x11transactionHashes\x12B\n" +
+	"\tmatch_any\x18\n" +
+	" \x01(\v2%.chain_indexer.v2.TransactionMatchAnyR\bmatchAnyB\x13\n" +
 	"\x11_transaction_hash\"\xd0\x03\n" +
 	"\tLogFilter\x12:\n" +
 	"\taddresses\x18\x01 \x01(\v2\x1c.chain_indexer.v2.AddressSetR\taddresses\x121\n" +
@@ -2409,7 +2486,7 @@ func file_chain_indexer_v2_common_proto_rawDescGZIP() []byte {
 }
 
 var file_chain_indexer_v2_common_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_chain_indexer_v2_common_proto_msgTypes = make([]protoimpl.MessageInfo, 29)
+var file_chain_indexer_v2_common_proto_msgTypes = make([]protoimpl.MessageInfo, 30)
 var file_chain_indexer_v2_common_proto_goTypes = []any{
 	(Order)(0),                    // 0: chain_indexer.v2.Order
 	(Consistency)(0),              // 1: chain_indexer.v2.Consistency
@@ -2442,10 +2519,11 @@ var file_chain_indexer_v2_common_proto_goTypes = []any{
 	(*DestinationInterval)(nil),   // 28: chain_indexer.v2.DestinationInterval
 	(*ExactCreation)(nil),         // 29: chain_indexer.v2.ExactCreation
 	(*DestinationPredicates)(nil), // 30: chain_indexer.v2.DestinationPredicates
-	(*TransactionFilter)(nil),     // 31: chain_indexer.v2.TransactionFilter
-	(*LogFilter)(nil),             // 32: chain_indexer.v2.LogFilter
-	(*TransferFilter)(nil),        // 33: chain_indexer.v2.TransferFilter
-	(*InternalFilter)(nil),        // 34: chain_indexer.v2.InternalFilter
+	(*TransactionMatchAny)(nil),   // 31: chain_indexer.v2.TransactionMatchAny
+	(*TransactionFilter)(nil),     // 32: chain_indexer.v2.TransactionFilter
+	(*LogFilter)(nil),             // 33: chain_indexer.v2.LogFilter
+	(*TransferFilter)(nil),        // 34: chain_indexer.v2.TransferFilter
+	(*InternalFilter)(nil),        // 35: chain_indexer.v2.InternalFilter
 }
 var file_chain_indexer_v2_common_proto_depIdxs = []int32{
 	6,  // 0: chain_indexer.v2.ReadContext.read_at:type_name -> chain_indexer.v2.ReadAt
@@ -2472,33 +2550,37 @@ var file_chain_indexer_v2_common_proto_depIdxs = []int32{
 	14, // 21: chain_indexer.v2.ExactCreation.transaction:type_name -> chain_indexer.v2.TransactionKey
 	28, // 22: chain_indexer.v2.DestinationPredicates.intervals:type_name -> chain_indexer.v2.DestinationInterval
 	29, // 23: chain_indexer.v2.DestinationPredicates.creations:type_name -> chain_indexer.v2.ExactCreation
-	7,  // 24: chain_indexer.v2.TransactionFilter.any_party:type_name -> chain_indexer.v2.AddressSet
-	7,  // 25: chain_indexer.v2.TransactionFilter.from:type_name -> chain_indexer.v2.AddressSet
-	7,  // 26: chain_indexer.v2.TransactionFilter.to:type_name -> chain_indexer.v2.AddressSet
-	10, // 27: chain_indexer.v2.TransactionFilter.block_range:type_name -> chain_indexer.v2.BlockRange
-	11, // 28: chain_indexer.v2.TransactionFilter.time_range:type_name -> chain_indexer.v2.TimeRange
-	9,  // 29: chain_indexer.v2.TransactionFilter.transaction_types:type_name -> chain_indexer.v2.TransactionTypeSet
-	30, // 30: chain_indexer.v2.TransactionFilter.destinations:type_name -> chain_indexer.v2.DestinationPredicates
-	8,  // 31: chain_indexer.v2.TransactionFilter.transaction_hashes:type_name -> chain_indexer.v2.HashSet
-	7,  // 32: chain_indexer.v2.LogFilter.addresses:type_name -> chain_indexer.v2.AddressSet
-	8,  // 33: chain_indexer.v2.LogFilter.topic0:type_name -> chain_indexer.v2.HashSet
-	8,  // 34: chain_indexer.v2.LogFilter.topic1:type_name -> chain_indexer.v2.HashSet
-	8,  // 35: chain_indexer.v2.LogFilter.topic2:type_name -> chain_indexer.v2.HashSet
-	8,  // 36: chain_indexer.v2.LogFilter.topic3:type_name -> chain_indexer.v2.HashSet
-	10, // 37: chain_indexer.v2.LogFilter.block_range:type_name -> chain_indexer.v2.BlockRange
-	7,  // 38: chain_indexer.v2.TransferFilter.any_party:type_name -> chain_indexer.v2.AddressSet
-	7,  // 39: chain_indexer.v2.TransferFilter.from:type_name -> chain_indexer.v2.AddressSet
-	7,  // 40: chain_indexer.v2.TransferFilter.to:type_name -> chain_indexer.v2.AddressSet
-	7,  // 41: chain_indexer.v2.TransferFilter.tokens:type_name -> chain_indexer.v2.AddressSet
-	10, // 42: chain_indexer.v2.TransferFilter.block_range:type_name -> chain_indexer.v2.BlockRange
-	5,  // 43: chain_indexer.v2.TransferFilter.token_kind:type_name -> chain_indexer.v2.TokenKind
-	7,  // 44: chain_indexer.v2.InternalFilter.any_party:type_name -> chain_indexer.v2.AddressSet
-	10, // 45: chain_indexer.v2.InternalFilter.block_range:type_name -> chain_indexer.v2.BlockRange
-	46, // [46:46] is the sub-list for method output_type
-	46, // [46:46] is the sub-list for method input_type
-	46, // [46:46] is the sub-list for extension type_name
-	46, // [46:46] is the sub-list for extension extendee
-	0,  // [0:46] is the sub-list for field type_name
+	7,  // 24: chain_indexer.v2.TransactionMatchAny.from:type_name -> chain_indexer.v2.AddressSet
+	7,  // 25: chain_indexer.v2.TransactionMatchAny.to:type_name -> chain_indexer.v2.AddressSet
+	8,  // 26: chain_indexer.v2.TransactionMatchAny.transaction_hashes:type_name -> chain_indexer.v2.HashSet
+	7,  // 27: chain_indexer.v2.TransactionFilter.any_party:type_name -> chain_indexer.v2.AddressSet
+	7,  // 28: chain_indexer.v2.TransactionFilter.from:type_name -> chain_indexer.v2.AddressSet
+	7,  // 29: chain_indexer.v2.TransactionFilter.to:type_name -> chain_indexer.v2.AddressSet
+	10, // 30: chain_indexer.v2.TransactionFilter.block_range:type_name -> chain_indexer.v2.BlockRange
+	11, // 31: chain_indexer.v2.TransactionFilter.time_range:type_name -> chain_indexer.v2.TimeRange
+	9,  // 32: chain_indexer.v2.TransactionFilter.transaction_types:type_name -> chain_indexer.v2.TransactionTypeSet
+	30, // 33: chain_indexer.v2.TransactionFilter.destinations:type_name -> chain_indexer.v2.DestinationPredicates
+	8,  // 34: chain_indexer.v2.TransactionFilter.transaction_hashes:type_name -> chain_indexer.v2.HashSet
+	31, // 35: chain_indexer.v2.TransactionFilter.match_any:type_name -> chain_indexer.v2.TransactionMatchAny
+	7,  // 36: chain_indexer.v2.LogFilter.addresses:type_name -> chain_indexer.v2.AddressSet
+	8,  // 37: chain_indexer.v2.LogFilter.topic0:type_name -> chain_indexer.v2.HashSet
+	8,  // 38: chain_indexer.v2.LogFilter.topic1:type_name -> chain_indexer.v2.HashSet
+	8,  // 39: chain_indexer.v2.LogFilter.topic2:type_name -> chain_indexer.v2.HashSet
+	8,  // 40: chain_indexer.v2.LogFilter.topic3:type_name -> chain_indexer.v2.HashSet
+	10, // 41: chain_indexer.v2.LogFilter.block_range:type_name -> chain_indexer.v2.BlockRange
+	7,  // 42: chain_indexer.v2.TransferFilter.any_party:type_name -> chain_indexer.v2.AddressSet
+	7,  // 43: chain_indexer.v2.TransferFilter.from:type_name -> chain_indexer.v2.AddressSet
+	7,  // 44: chain_indexer.v2.TransferFilter.to:type_name -> chain_indexer.v2.AddressSet
+	7,  // 45: chain_indexer.v2.TransferFilter.tokens:type_name -> chain_indexer.v2.AddressSet
+	10, // 46: chain_indexer.v2.TransferFilter.block_range:type_name -> chain_indexer.v2.BlockRange
+	5,  // 47: chain_indexer.v2.TransferFilter.token_kind:type_name -> chain_indexer.v2.TokenKind
+	7,  // 48: chain_indexer.v2.InternalFilter.any_party:type_name -> chain_indexer.v2.AddressSet
+	10, // 49: chain_indexer.v2.InternalFilter.block_range:type_name -> chain_indexer.v2.BlockRange
+	50, // [50:50] is the sub-list for method output_type
+	50, // [50:50] is the sub-list for method input_type
+	50, // [50:50] is the sub-list for extension type_name
+	50, // [50:50] is the sub-list for extension extendee
+	0,  // [0:50] is the sub-list for field type_name
 }
 
 func init() { file_chain_indexer_v2_common_proto_init() }
@@ -2521,17 +2603,17 @@ func file_chain_indexer_v2_common_proto_init() {
 		(*Key_Holder)(nil),
 		(*Key_Search)(nil),
 	}
-	file_chain_indexer_v2_common_proto_msgTypes[25].OneofWrappers = []any{}
 	file_chain_indexer_v2_common_proto_msgTypes[26].OneofWrappers = []any{}
 	file_chain_indexer_v2_common_proto_msgTypes[27].OneofWrappers = []any{}
 	file_chain_indexer_v2_common_proto_msgTypes[28].OneofWrappers = []any{}
+	file_chain_indexer_v2_common_proto_msgTypes[29].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chain_indexer_v2_common_proto_rawDesc), len(file_chain_indexer_v2_common_proto_rawDesc)),
 			NumEnums:      6,
-			NumMessages:   29,
+			NumMessages:   30,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

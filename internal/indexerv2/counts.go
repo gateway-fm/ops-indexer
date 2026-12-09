@@ -2,6 +2,8 @@ package indexerv2
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	pb "github.com/gateway-fm/chain-indexer/gen/go/chain_indexer/v2"
 	"google.golang.org/protobuf/proto"
@@ -32,10 +34,51 @@ func (s *Service) CountTransactions(ctx context.Context, r *pb.CountTransactions
 	if e := validateTx(r.Filter); e != nil {
 		return nil, e
 	}
+	// These predicates are fully evaluated in PostgreSQL. Do not fetch and
+	// decode thousands of transaction rows merely to count them.
+	if f := r.GetFilter(); f.GetMatchAny() != nil && f.AnyParty == nil && f.TimeRange == nil && f.TransactionTypes == nil && f.Destinations == nil {
+		return s.countTransactionsSQL(ctx, r)
+	}
 	q := query{family: "transactions", blocks: r.GetFilter().GetBlockRange(), times: r.GetFilter().GetTimeRange(), match: func(m proto.Message) bool { return matchesTx(r.Filter, m.(*pb.Transaction)) }}
 	q.where, q.args = txSourceWhere(r.GetFilter())
 	return s.count(ctx, r, r.Read, q)
 }
+func (s *Service) countTransactionsSQL(ctx context.Context, r *pb.CountTransactionsRequest) (*pb.CountResponse, error) {
+	v, err := s.begin(ctx, r, r.Read, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer v.close()
+	filter := r.GetFilter()
+	blocks := filter.GetBlockRange()
+	if v.effectiveRange != nil {
+		blocks = v.effectiveRange
+	}
+	from, to, end, err := v.scope(blocks, nil, true)
+	if err != nil {
+		return nil, err
+	}
+	page := v.page(pb.Consistency_CONSISTENCY_SNAPSHOT)
+	page.EndedAt = end
+	out := &pb.CountResponse{Page: page}
+	if v.emptyScope {
+		page.EndedAt = pb.EndedAt_ENDED_AT_END_OF_RANGE
+	} else if from <= to {
+		where, args := txSourceWhere(filter)
+		for i := range args {
+			where = strings.ReplaceAll(where, fmt.Sprintf("@%d@", i+1), fmt.Sprintf("$%d", i+3))
+		}
+		sql := "SELECT count(*) FROM transactions r WHERE r.block_number BETWEEN $1 AND $2 AND (" + where + ")"
+		if err := v.tx.QueryRow(v.ctx, sql, append([]any{int64(from), int64(to)}, args...)...).Scan(&out.Count); err != nil {
+			return nil, countError(v.ctx, err)
+		}
+	}
+	if err := v.commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (s *Service) CountLogs(ctx context.Context, r *pb.CountLogsRequest) (*pb.CountResponse, error) {
 	if e := validateMessage(r); e != nil {
 		return nil, e

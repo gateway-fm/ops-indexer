@@ -65,7 +65,7 @@ func validateTx(f *pb.TransactionFilter) error {
 	if f == nil {
 		return nil
 	}
-	for _, s := range []*pb.AddressSet{f.AnyParty, f.From, f.To} {
+	for _, s := range []*pb.AddressSet{f.AnyParty, f.From, f.To, f.MatchAny.GetFrom(), f.MatchAny.GetTo()} {
 		if e := addresses(s); e != nil {
 			return e
 		}
@@ -73,8 +73,10 @@ func validateTx(f *pb.TransactionFilter) error {
 	if f.TransactionHash != nil && len(f.TransactionHash) != 32 {
 		return invalid("INVALID_FILTER")
 	}
-	if e := hashes(f.TransactionHashes); e != nil {
-		return e
+	for _, s := range []*pb.HashSet{f.TransactionHashes, f.MatchAny.GetTransactionHashes()} {
+		if e := hashes(s); e != nil {
+			return e
+		}
 	}
 	if f.TransactionTypes != nil && len(f.TransactionTypes.Types) > maxSet {
 		return invalid("FILTER_SET_TOO_LARGE")
@@ -130,6 +132,14 @@ func addressTexts(s *pb.AddressSet) []string {
 	return out
 }
 
+func hashTexts(s *pb.HashSet) []string {
+	out := make([]string, 0, len(s.GetHashes()))
+	for _, h := range s.GetHashes() {
+		out = append(out, hexString(h))
+	}
+	return out
+}
+
 // txSourceWhere pushes exact hash and address predicates into SQL, so a hash
 // set is an index lookup and the scan budget counts matching rows, not every
 // raw row a sparse filter walks. A creation's contract address is a correlated
@@ -141,11 +151,7 @@ func txSourceWhere(f *pb.TransactionFilter) (string, []any) {
 		w.conditions = append(w.conditions, "r.hash="+w.add(hexString(h)))
 	}
 	if s := f.GetTransactionHashes(); s != nil {
-		hs := make([]string, 0, len(s.Hashes))
-		for _, h := range s.Hashes {
-			hs = append(hs, hexString(h))
-		}
-		w.conditions = append(w.conditions, "r.hash=ANY("+w.add(hs)+"::text[])")
+		w.conditions = append(w.conditions, "r.hash=ANY("+w.add(hashTexts(s))+"::text[])")
 	}
 	if s := f.GetAnyParty(); s != nil {
 		p := w.add(addressTexts(s))
@@ -157,6 +163,23 @@ func txSourceWhere(f *pb.TransactionFilter) (string, []any) {
 	if s := f.GetTo(); s != nil {
 		w.conditions = append(w.conditions, "r.to_address=ANY("+w.add(addressTexts(s))+"::text[])")
 	}
+	if m := f.GetMatchAny(); m != nil {
+		var alternatives []string
+		if set := m.GetFrom(); len(set.GetAddresses()) > 0 {
+			alternatives = append(alternatives, "r.from_address=ANY("+w.add(addressTexts(set))+"::text[])")
+		}
+		if set := m.GetTo(); len(set.GetAddresses()) > 0 {
+			alternatives = append(alternatives, "r.to_address=ANY("+w.add(addressTexts(set))+"::text[])")
+		}
+		if set := m.GetTransactionHashes(); len(set.GetHashes()) > 0 {
+			alternatives = append(alternatives, "r.hash=ANY("+w.add(hashTexts(set))+"::text[])")
+		}
+		if len(alternatives) == 0 {
+			w.conditions = append(w.conditions, "FALSE")
+		} else {
+			w.conditions = append(w.conditions, "("+strings.Join(alternatives, " OR ")+")")
+		}
+	}
 	return w.where()
 }
 func matchesTx(f *pb.TransactionFilter, t *pb.Transaction) bool {
@@ -164,6 +187,12 @@ func matchesTx(f *pb.TransactionFilter, t *pb.Transaction) bool {
 		return true
 	}
 	if !addressMatch(f.AnyParty, t.From, t.To, t.ContractAddress) || !addressMatch(f.From, t.From) || !addressMatch(f.To, t.To) {
+		return false
+	}
+	if m := f.MatchAny; m != nil &&
+		!(m.From != nil && addressMatch(m.From, t.From) ||
+			m.To != nil && addressMatch(m.To, t.To) ||
+			m.TransactionHashes != nil && hashMatch(m.TransactionHashes, t.Key.Hash)) {
 		return false
 	}
 	if f.TransactionHash != nil && !bytes.Equal(f.TransactionHash, t.Key.Hash) {

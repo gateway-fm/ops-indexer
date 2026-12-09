@@ -131,6 +131,11 @@ matching transaction in ascending `(block, index, hash)` order, or an absent
 transaction for a target without a match. All destination and scope predicates
 still apply. `CountTransactions`, `CountLogs` and `CountTokenTransfers` use the
 same filters as their corresponding lists and return an exact answer or error.
+For transactions, `match_any` matches the sender (`from`), recipient (`to`),
+or hash (`transaction_hashes`) against the supplied sets. Each set has the
+existing 4,096-entry limit. An empty `match_any` matches nothing. The block
+range and all other filters apply to the whole union, and a transaction that
+matches several alternatives contributes once to the count.
 
 ## Points and batch children
 
