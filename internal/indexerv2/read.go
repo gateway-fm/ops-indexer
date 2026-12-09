@@ -256,23 +256,12 @@ func (s *Service) begin(ctx context.Context, request proto.Message, read *pb.Rea
 		floor = *read.ExpectedRunFloor
 	}
 	retained := max(floor, r.history)
-	var count int64
 	if retained > number {
 		return fail(r.pruned())
 	}
-	if e = tx.QueryRow(bounded, `SELECT count(*) FROM blocks WHERE number BETWEEN $1 AND $2`, int64(retained), int64(number)).Scan(&count); e != nil {
+	floor, e = s.proveBlockCoverage(r, floor, retained, number, pinned)
+	if e != nil {
 		return fail(e)
-	}
-	if uint64(count) != number-retained+1 {
-		if pinned {
-			return fail(failure(codes.Aborted, "INDEX_RUN_CHANGED"))
-		}
-		var next int64
-		e = tx.QueryRow(bounded, `WITH ordered AS (SELECT number,lag(number) OVER (ORDER BY number) AS previous FROM blocks WHERE number BETWEEN $1 AND $2) SELECT max(number) FILTER (WHERE previous IS NULL OR number>previous+1) FROM ordered`, int64(retained), int64(number)).Scan(&next)
-		if e != nil {
-			return fail(e)
-		}
-		floor = uint64(next)
 	}
 	r.runFloor = floor
 	if key := page.GetStartAfter(); key != nil {

@@ -175,6 +175,58 @@ func TestV2Contract(t *testing.T) {
 			t.Fatalf("physical gap leaked older rows: %v", p)
 		}
 	})
+	t.Run("coverage_does_not_block_preparing_the_next_block", func(t *testing.T) {
+		ctx := reset(t)
+		if _, err := client.GetChainView(ctx, &indexerv2.GetChainViewRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		later, err := h.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer later.Rollback(ctx)
+		const insert = `INSERT INTO blocks(number,hash,parent_hash,timestamp,gas_used,gas_limit,transaction_count)
+ VALUES($1,'0x'||lpad(to_hex($1::bigint),64,'0'),'0x'||lpad(to_hex($1::bigint-1),64,'0'),1700000000+$1,0,1,0)`
+		if _, err := later.Exec(ctx, insert, int64(7)); err != nil {
+			t.Fatal(err)
+		}
+		// The ingest pipeline can prepare a later block before an earlier
+		// one commits. A watermark row lock at INSERT would block this.
+		if _, err := h.pool.Exec(ctx, insert, int64(6)); err != nil {
+			t.Fatal(err)
+		}
+		if err := later.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		view, err := client.GetChainView(ctx, &indexerv2.GetChainViewRequest{})
+		if err != nil || view.GetSafeHead().GetBlockNumber() != 7 || view.GetPage().GetRunFloorBlock() != 0 {
+			t.Fatalf("append lost coverage: %v %v", view, err)
+		}
+	})
+	t.Run("cached_run_invalidated_by_detach_and_reattach", func(t *testing.T) {
+		ctx := reset(t)
+		before, err := client.GetChainView(ctx, &indexerv2.GetChainViewRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if before.GetPage().GetRunFloorBlock() != 0 {
+			t.Fatalf("unexpected initial floor %v", before)
+		}
+		// Detached tables no longer execute the parent's row trigger. Their
+		// OID and file are unchanged when a row is deleted and they reattach.
+		_, err = h.pool.Exec(ctx, `ALTER TABLE blocks DETACH PARTITION blocks_legacy;
+ DELETE FROM blocks_legacy WHERE number=2;
+ ALTER TABLE blocks ATTACH PARTITION blocks_legacy FOR VALUES FROM (MINVALUE) TO (MAXVALUE)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.CountTransactions(ctx, &indexerv2.CountTransactionsRequest{Read: v2Resume(before.GetPage())})
+		v2RequireReason(t, err, codes.Aborted, "INDEX_RUN_CHANGED")
+		after, err := client.GetChainView(ctx, &indexerv2.GetChainViewRequest{})
+		if err != nil || after.GetPage().GetRunFloorBlock() != 3 {
+			t.Fatalf("forgot retained gap: %v %v", after, err)
+		}
+	})
 	t.Run("reorg_anchor_rejected", func(t *testing.T) {
 		ctx := reset(t)
 		p, e := client.ListTransactions(ctx, &indexerv2.ListTransactionsRequest{Page: &indexerv2.PageRequest{PageSize: 1}})

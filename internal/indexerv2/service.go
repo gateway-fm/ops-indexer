@@ -6,13 +6,15 @@ import (
 	pb "github.com/gateway-fm/chain-indexer/gen/go/chain_indexer/v2"
 	"github.com/gateway-fm/chain-indexer/internal/db"
 	"github.com/gateway-fm/chain-indexer/internal/nodelookup"
+	"sync/atomic"
 )
 
 type Service struct {
 	pb.UnimplementedIndexerServiceServer
-	db     *db.DB
-	lookup *nodelookup.Lookup
-	ready  func() bool
+	db            *db.DB
+	lookup        *nodelookup.Lookup
+	ready         func() bool
+	blockCoverage atomic.Pointer[blockCoverage]
 }
 
 func New(database *db.DB, lookup *nodelookup.Lookup, ready func() bool) *Service {
