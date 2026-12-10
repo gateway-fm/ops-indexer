@@ -899,7 +899,8 @@ var errRangeHasDependents = errors.New("objects outside the indexer depend on th
 
 // historyDependents lists the objects that Postgres would refuse to drop table for: views that read it and foreign
 // keys that reference it, which consumers made on the history tables before they were partitioned, and any other.
-// The table's own constraints, such as the bound DETACH CONCURRENTLY adds, are not among them.
+// The table's own constraints, such as the bound DETACH CONCURRENTLY adds, are not among them, and neither are the
+// indexer's own block-coverage triggers (migration 041), which every blocks partition carries as a clone.
 func (d *DB) historyDependents(ctx context.Context, table string) ([]string, error) {
 	rows, err := d.pool.Query(ctx, `
 		SELECT DISTINCT COALESCE(
@@ -910,6 +911,9 @@ func (d *DB) historyDependents(ctx context.Context, table string) ([]string, err
 		WHERE d.refclassid = 'pg_class'::regclass AND d.refobjid = to_regclass($1) AND d.deptype = 'n'
 		  AND NOT EXISTS (SELECT 1 FROM pg_constraint c
 		                  WHERE d.classid = 'pg_constraint'::regclass AND c.oid = d.objid AND c.conrelid = d.refobjid)
+		  AND NOT EXISTS (SELECT 1 FROM pg_trigger tg
+		                  WHERE d.classid = 'pg_trigger'::regclass AND tg.oid = d.objid AND tg.tgrelid = d.refobjid
+		                    AND tg.tgname IN ('indexer_block_coverage_write', 'indexer_block_coverage_changes'))
 		ORDER BY 1`, table)
 	if err != nil {
 		return nil, err
