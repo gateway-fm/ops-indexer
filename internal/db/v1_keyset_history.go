@@ -3,6 +3,9 @@ package db
 import (
 	"context"
 	"fmt"
+	"math"
+	"strconv"
+
 	"github.com/gateway-fm/chain-indexer/internal/types"
 	"github.com/jackc/pgx/v5"
 )
@@ -67,8 +70,102 @@ func (d *DB) V1Transactions(ctx context.Context, f V1TransactionFilter, p V1Page
 	if f.GlobalTotal && len(d.HiddenTxTypes) == 0 {
 		q.total = `SELECT COALESCE((SELECT count FROM chain_counters WHERE name='transactions_total'),(SELECT count(*) FROM transactions WHERE block_number>=history_from()))`
 	}
+	// The plain address feed (both directions, no other row filter) reads
+	// through the address indexes: the OR with the transfer EXISTS above would
+	// walk the whole transaction index newest first and filter every row.
+	if d.v1AddressFeedIndexed(f) {
+		address := f.Address
+		q.fetch = func(ctx context.Context, tx pgx.Tx, lower, upper uint64, key []string, limit int) (pgx.Rows, error) {
+			block, index := int64(math.MaxInt64), int64(0)
+			if upper > 0 {
+				block = int64(upper)
+			}
+			if len(key) > 0 {
+				if len(key) != 3 {
+					return nil, ErrV1Cursor
+				}
+				b, errB := strconv.ParseInt(key[0], 10, 64)
+				i, errI := strconv.ParseInt(key[1], 10, 32)
+				if errB != nil || errI != nil || b < 0 || i < 0 {
+					return nil, ErrV1Cursor
+				}
+				// tx_index is unique within a block, so (block, tx_index) is the
+				// whole position; the hash only breaks ties that cannot occur.
+				block, index = b, i
+			}
+			return tx.Query(ctx, v1AddressFeedQuery, address, block, index, limit, int64(lower))
+		}
+	}
 	return v1Read(ctx, d, q, p)
 }
+
+// v1AddressFeedIndexed reports whether f is the plain address feed: both
+// directions and no row filter besides the block range, so the per-branch
+// limits of v1AddressFeedQuery are exact.
+func (d *DB) v1AddressFeedIndexed(f V1TransactionFilter) bool {
+	return f.Address != "" && f.Direction != "from" && f.Direction != "to" && f.Block == nil && f.Hash == "" &&
+		f.TimeFrom == nil && f.TimeTo == nil && f.Status == nil && f.CategoryMask == 0 && len(d.HiddenTxTypes) == 0
+}
+
+// v1AddressFeedQuery is the address feed of GetTransactionsByAddress
+// (addressTransactionsQuery: the sender branch, the recipient branch and the
+// transactions the address takes part in only through its own transfers, each
+// ordered and limited on its own index) with V1's lower block ($5, the
+// history floor or the range start), the categories column and the V1 order.
+// $2/$3 is the exclusive (block_number, tx_index) position and $4 the limit.
+const v1AddressFeedQuery = `
+	WITH RECURSIVE transfer_blocks(block_number, depth) AS (
+		SELECT $2::bigint, 0::bigint
+		UNION ALL
+		SELECT below.block_number, walked.depth + 1
+		FROM transfer_blocks walked
+		CROSS JOIN LATERAL (
+			(SELECT tt.block_number FROM token_transfers tt
+			 WHERE tt.from_address = $1 AND tt.block_number < walked.block_number AND tt.block_number >= $5
+			 ORDER BY tt.block_number DESC LIMIT 1)
+			UNION ALL
+			(SELECT tt.block_number FROM token_transfers tt
+			 WHERE tt.to_address = $1 AND tt.block_number < walked.block_number AND tt.block_number >= $5
+			 ORDER BY tt.block_number DESC LIMIT 1)
+			ORDER BY block_number DESC LIMIT 1
+		) below
+		WHERE walked.depth < $4
+	),
+	transfer_txs AS (
+		SELECT DISTINCT tt.tx_hash, tt.block_number FROM token_transfers tt
+		WHERE (tt.from_address = $1 OR tt.to_address = $1)
+		  AND tt.block_number BETWEEN greatest((SELECT min(block_number) FROM transfer_blocks), $5) AND $2
+	),
+	page_transfer_txs AS (
+		SELECT tx_hash, block_number FROM (
+			SELECT tx_hash, block_number,
+				count(*) FILTER (WHERE block_number < $2)
+					OVER (ORDER BY block_number DESC RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS txs_in_newer_blocks
+			FROM transfer_txs
+		) ranked
+		WHERE txs_in_newer_blocks < $4
+	)
+	SELECT * FROM (
+		(SELECT ` + v1AddressFeedCols + ` FROM transactions t
+		 WHERE t.from_address = $1 AND (t.block_number, t.tx_index) < ($2, $3) AND t.block_number >= $5
+		 ORDER BY t.block_number DESC, t.tx_index DESC LIMIT $4)
+		UNION
+		(SELECT ` + v1AddressFeedCols + ` FROM transactions t
+		 WHERE t.to_address = $1 AND (t.block_number, t.tx_index) < ($2, $3) AND t.block_number >= $5
+		 ORDER BY t.block_number DESC, t.tx_index DESC LIMIT $4)
+		UNION
+		(SELECT t.* FROM page_transfer_txs c
+		 CROSS JOIN LATERAL (
+			SELECT ` + v1AddressFeedCols + ` FROM transactions t
+			WHERE t.hash = c.tx_hash AND t.block_number = c.block_number LIMIT 1
+		 ) t
+		 WHERE (t.block_number, t.tx_index) < ($2, $3) AND t.block_number >= $5
+		 ORDER BY t.block_number DESC, t.tx_index DESC LIMIT $4)
+	) t
+	ORDER BY t.block_number DESC, t.tx_index DESC, t.hash DESC LIMIT $4`
+
+const v1AddressFeedCols = `t.hash,t.block_number,t.block_timestamp,t.tx_index,t.from_address,t.to_address,t.value::text,t.gas_used,t.gas_price,t.gas_limit,t.max_fee_per_gas,t.max_priority_fee_per_gas,t.nonce,t.tx_type,t.input_data,t.status,t.error,t.revert_reason,t.created_at,t.categories`
+
 func fmtV1AddressTx(n int) string {
 	return fmt.Sprintf(`(t.from_address=$%d OR t.to_address=$%d OR EXISTS(SELECT 1 FROM token_transfers tt WHERE tt.block_number=t.block_number AND tt.tx_hash=t.hash AND (tt.from_address=$%d OR tt.to_address=$%d)))`, n, n, n, n)
 }

@@ -56,8 +56,14 @@ type v1Query[T any] struct {
 	skipTotal              bool
 	totalArgs              []any
 	scan                   func(pgx.Rows) ([]T, error)
-	key                    func(T) []string
-	block                  func(T) uint64
+	// fetch, when set, reads one page after key instead of the generic
+	// SELECT ... WHERE ... ORDER BY ... LIMIT, for a source whose plain form
+	// cannot use an index. lower is the effective lower block (history floor
+	// or the range start); upper is the exclusive range end, 0 for none. It
+	// must return the same rows in the same order as the generic form.
+	fetch func(ctx context.Context, tx pgx.Tx, lower, upper uint64, key []string, limit int) (pgx.Rows, error)
+	key   func(T) []string
+	block func(T) uint64
 }
 
 func (q *v1Query[T]) add(condition string, value any) {
@@ -99,6 +105,23 @@ func (q *v1Query[T]) seek(key []string) (string, []any, error) {
 	if len(key) != len(q.order) {
 		return "", nil, ErrV1Cursor
 	}
+	// When every key column sorts the same way, one row-value comparison is an
+	// index condition: the scan starts at the cursor. The expanded OR below is a
+	// filter, so the scan walked every row between the first page and the cursor.
+	if sameDirection(q.order) {
+		cols := make([]string, len(key))
+		refs := make([]string, len(key))
+		for i, o := range q.order {
+			args = append(args, key[i])
+			cols[i] = o.column
+			refs[i] = fmt.Sprintf("$%d::%s", len(args), o.cast)
+		}
+		op := ">"
+		if q.order[0].descending {
+			op = "<"
+		}
+		return " AND (" + strings.Join(cols, ",") + ")" + op + "(" + strings.Join(refs, ",") + ")", args, nil
+	}
 	parts := make([]string, len(key))
 	prefix := []string{}
 	for i, o := range q.order {
@@ -112,6 +135,31 @@ func (q *v1Query[T]) seek(key []string) (string, []any, error) {
 		prefix = append(prefix, o.column+"="+ref)
 	}
 	return " AND (" + strings.Join(parts, " OR ") + ")", args, nil
+}
+
+// page reads up to limit rows after key.
+func (q *v1Query[T]) page(ctx context.Context, tx pgx.Tx, where string, lower uint64, key []string, limit int) (pgx.Rows, error) {
+	if q.fetch != nil {
+		return q.fetch(ctx, tx, lower, q.upper, key, limit)
+	}
+	seek, args, err := q.seek(key)
+	if err != nil {
+		return nil, err
+	}
+	args = append(args, limit)
+	return tx.Query(ctx, "SELECT "+q.columns+" FROM "+q.from+" WHERE "+where+seek+" ORDER BY "+q.orderSQL()+fmt.Sprintf(" LIMIT $%d", len(args)), args...)
+}
+
+func sameDirection(order []v1Order) bool {
+	if len(order) == 0 {
+		return false
+	}
+	for _, o := range order[1:] {
+		if o.descending != order[0].descending {
+			return false
+		}
+	}
+	return true
 }
 
 const v1LegacyMaxRows = 10000
@@ -200,12 +248,7 @@ func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (ou
 			return out, ErrV1PageBudget
 		}
 		step := min(in.Limit, skip-skipped)
-		seek, args, e := q.seek(key)
-		if e != nil {
-			return out, e
-		}
-		args = append(args, step)
-		rows, e := tx.Query(ctx, "SELECT "+q.columns+" FROM "+q.from+" WHERE "+where+seek+" ORDER BY "+q.orderSQL()+fmt.Sprintf(" LIMIT $%d", len(args)), args...)
+		rows, e := q.page(ctx, tx, where, max(floor, q.lower), key, step)
 		if e != nil {
 			return out, e
 		}
@@ -224,12 +267,7 @@ func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (ou
 		key = q.key(items[len(items)-1])
 		skipped += len(items)
 	}
-	seek, args, err := q.seek(key)
-	if err != nil {
-		return out, err
-	}
-	args = append(args, in.Limit+1)
-	rows, err := tx.Query(ctx, "SELECT "+q.columns+" FROM "+q.from+" WHERE "+where+seek+" ORDER BY "+q.orderSQL()+fmt.Sprintf(" LIMIT $%d", len(args)), args...)
+	rows, err := q.page(ctx, tx, where, max(floor, q.lower), key, in.Limit+1)
 	if err != nil {
 		return out, err
 	}
