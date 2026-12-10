@@ -91,3 +91,34 @@ func BenchmarkCountTransactionsMatchAny(b *testing.B) {
 		}
 	})
 }
+
+// BenchmarkV1AccountsCatalog prices the accounts catalog (address_stats by
+// tx_count DESC, address ASC): the first page and a page 2,000 rows deep.
+func BenchmarkV1AccountsCatalog(b *testing.B) {
+	runScaled(b, func(b *testing.B, d *DB) {
+		ctx := context.Background()
+		first := V1PageInput{Limit: 25}
+		r, err := d.V1Addresses(ctx, V1PageInput{Limit: 1000, Page: 3})
+		if err != nil || len(r.Rows) == 0 {
+			b.Fatalf("deep page: %v", err)
+		}
+		last := r.Rows[len(r.Rows)-1]
+		probe, err := d.V1Addresses(ctx, first)
+		if err != nil || probe.Next == nil {
+			b.Fatalf("first page: %v", err)
+		}
+		deep := V1PageInput{Limit: 25, Position: V1PagePosition{Key: []string{v1I(last.TxCount), last.Address}, Source: probe.Next.Source, Page: 80}}
+		for _, c := range []struct {
+			name string
+			in   V1PageInput
+		}{{"first", first}, {"deep", deep}} {
+			b.Run(c.name, func(b *testing.B) {
+				for i := 0; i < b.N; i++ {
+					if r, err := d.V1Addresses(ctx, c.in); err != nil || len(r.Rows) == 0 {
+						b.Fatalf("%v", err)
+					}
+				}
+			})
+		}
+	})
+}
