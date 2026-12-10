@@ -227,3 +227,33 @@ func TestHistorySnapshotPreservesStricterOperatorCaps(t *testing.T) {
 	require.Equal(t, "50ms", lock)
 	require.Equal(t, "80ms", statement)
 }
+
+// A V1 read sets up its snapshot in one round trip and sends its last query
+// with the COMMIT and the gate release: afterwards the gate is free, the pooled
+// connection is reused idle, and its session lock_timeout is untouched.
+func TestV1ReadReleasesGateWithItsCommit(t *testing.T) {
+	d, done := setupTestDB(t)
+	defer done()
+	ctx := context.Background()
+	cfg := d.pool.Config().Copy()
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "1700ms"
+	cfg.MaxConns = 1
+	cfg.MinConns = 0
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+	defer pool.Close()
+	limited := &DB{pool: pool, HiddenTxTypes: []int{}}
+	var beforePID uint32
+	require.NoError(t, pool.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&beforePID))
+	for _, f := range []V1TransactionFilter{{}, {Address: "0xa"}} {
+		_, err := limited.V1Transactions(ctx, f, V1PageInput{Limit: 5})
+		require.NoError(t, err)
+	}
+	var afterPID uint32
+	var timeout, status string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT pg_backend_pid(), current_setting('lock_timeout'), (SELECT count(*)::text FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid())`).Scan(&afterPID, &timeout, &status))
+	require.Equal(t, beforePID, afterPID, "the connection went back to the pool idle")
+	require.Equal(t, "1700ms", timeout)
+	require.Equal(t, "0", status, "the gate was released with the commit")
+	assertHistoryGateFree(t, d)
+}

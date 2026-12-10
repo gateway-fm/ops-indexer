@@ -75,25 +75,25 @@ func (d *DB) V1Transactions(ctx context.Context, f V1TransactionFilter, p V1Page
 	// walk the whole transaction index newest first and filter every row.
 	if d.v1AddressFeedIndexed(f) {
 		address := f.Address
-		q.fetch = func(ctx context.Context, tx pgx.Tx, lower, upper uint64, key []string, limit int) (pgx.Rows, error) {
+		q.fetch = func(lower, upper uint64, key []string, limit int) (string, []any, error) {
 			block, index := int64(math.MaxInt64), int64(0)
 			if upper > 0 {
 				block = int64(upper)
 			}
 			if len(key) > 0 {
 				if len(key) != 3 {
-					return nil, ErrV1Cursor
+					return "", nil, ErrV1Cursor
 				}
 				b, errB := strconv.ParseInt(key[0], 10, 64)
 				i, errI := strconv.ParseInt(key[1], 10, 32)
 				if errB != nil || errI != nil || b < 0 || i < 0 {
-					return nil, ErrV1Cursor
+					return "", nil, ErrV1Cursor
 				}
 				// tx_index is unique within a block, so (block, tx_index) is the
 				// whole position; the hash only breaks ties that cannot occur.
 				block, index = b, i
 			}
-			return tx.Query(ctx, v1AddressFeedQuery, address, block, index, limit, int64(lower))
+			return v1AddressFeedQuery, []any{address, block, index, limit, int64(lower)}, nil
 		}
 	}
 	return v1Read(ctx, d, q, p)
