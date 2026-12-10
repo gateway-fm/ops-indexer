@@ -283,6 +283,11 @@ before applying this migration. Existing valid named indexes are reused. Do not
 resume the upgraded process until migrations complete. Newly created history
 partitions inherit the parent seek indexes.
 
+One-time startup cost: on PostgreSQL 15 with 1M transactions and 100k addresses,
+migrations 039 and 040 build their indexes in about 2.3 s, during which the
+indexer serves no gRPC and ingests nothing; expect roughly 15–20 s at 7M
+transactions.
+
 ## Validation
 
 `internal/grpcserver/v2_contract_test.go` exercises the production gRPC server
