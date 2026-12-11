@@ -45,7 +45,12 @@ func (d *DB) V1Addresses(ctx context.Context, p V1PageInput) (V1PageResult[types
 	return v1Read(ctx, d, q, p)
 }
 func (d *DB) V1Holders(ctx context.Context, token string, p V1PageInput) (V1PageResult[types.TokenHolder], error) {
-	q := v1Query[types.TokenHolder]{columns: `c.address,c.balance::text,(c.balance/NULLIF((SELECT SUM(balance) FROM token_balances_current WHERE token_address=c.token_address AND balance>0),0)*100)::numeric(10,4),EXISTS(SELECT 1 FROM contracts WHERE address=c.address)`, from: "token_balances_current c", conditions: []string{"c.balance>0"}, order: []v1Order{v1Desc("c.balance", "numeric"), v1Asc("c.address", "text")}, key: func(t types.TokenHolder) []string { return []string{string(t.Balance), t.Address} }, scan: func(rows pgx.Rows) ([]types.TokenHolder, error) {
+	return v1Read(ctx, d, v1HoldersQuery(token), p)
+}
+
+// v1HoldersQuery lists a token's holders, largest balance first.
+func v1HoldersQuery(token string) v1Query[types.TokenHolder] {
+	q := v1Query[types.TokenHolder]{from: "token_balances_current c", conditions: []string{"c.balance>0"}, order: []v1Order{v1Desc("c.balance", "numeric"), v1Asc("c.address", "text")}, key: func(t types.TokenHolder) []string { return []string{string(t.Balance), t.Address} }, scan: func(rows pgx.Rows) ([]types.TokenHolder, error) {
 		var out []types.TokenHolder
 		for rows.Next() {
 			var t types.TokenHolder
@@ -57,9 +62,12 @@ func (d *DB) V1Holders(ctx context.Context, token string, p V1PageInput) (V1Page
 		return out, rows.Err()
 	}}
 	q.add("c.token_address=$%d", token)
+	// The supply reads the bound token, not c.token_address: uncorrelated, it is
+	// evaluated once per query (an InitPlan), not once per returned holder.
+	q.columns = fmt.Sprintf(`c.address,c.balance::text,(c.balance/NULLIF((SELECT SUM(balance) FROM token_balances_current WHERE token_address=$%d AND balance>0),0)*100)::numeric(10,4),EXISTS(SELECT 1 FROM contracts WHERE address=c.address)`, len(q.args))
 	q.total = `SELECT COALESCE((SELECT holder_count FROM tokens WHERE address=$1),(SELECT COUNT(*) FROM token_balances_current WHERE token_address=$1 AND balance>0))`
 	q.totalArgs = []any{token}
-	return v1Read(ctx, d, q, p)
+	return q
 }
 func (d *DB) V1Inventory(ctx context.Context, token, id string, p V1PageInput) (V1PageResult[types.TokenInventoryItem], error) {
 	q := v1Query[types.TokenInventoryItem]{columns: `n.token_id::text,n.owner,n.token_uri`, from: "nft_tokens n", conditions: []string{"owner<>'0x0000000000000000000000000000000000000000'"}, order: []v1Order{v1Asc("n.token_id", "numeric")}, key: func(t types.TokenInventoryItem) []string { return []string{t.TokenID} }, scan: func(rows pgx.Rows) ([]types.TokenInventoryItem, error) {
