@@ -904,6 +904,39 @@ INSERT INTO token_balances_current(token_address,address,block_number,balance) V
 			t.Fatalf("exact creation + hash did not match: %v", q)
 		}
 	})
+	t.Run("selective_log_filters_are_narrowed_before_the_budget", func(t *testing.T) {
+		ctx := reset(t)
+		// 20,001 busy logs, then three that match by address and topics: an
+		// address or topic filter is an index lookup, not a budget-sized scan.
+		_, e := h.pool.Exec(ctx, `INSERT INTO logs(tx_hash,log_index,address,topic0,data,block_number) SELECT '0x'||lpad('1005',64,'0'),n,'0xbbb0000000000000000000000000000000000002','0x'||repeat('11',32),'0x',5 FROM generate_series(0,20000) n`)
+		if e != nil {
+			t.Fatal(e)
+		}
+		_, e = h.pool.Exec(ctx, `INSERT INTO logs(tx_hash,log_index,address,topic0,topic1,data,block_number) SELECT '0x'||lpad('1005',64,'0'),30000+n,'0xeee0000000000000000000000000000000000005','0x'||repeat('22',32),'0x'||repeat('33',32),'0x',5 FROM generate_series(1,3) n`)
+		if e != nil {
+			t.Fatal(e)
+		}
+		selective := []*indexerv2.LogFilter{
+			{Addresses: &indexerv2.AddressSet{Addresses: [][]byte{v2Address("eee0000000000000000000000000000000000005")}}},
+			{Topic0: &indexerv2.HashSet{Hashes: [][]byte{bytes.Repeat([]byte{0x22}, 32)}}},
+			{Topic1: &indexerv2.HashSet{Hashes: [][]byte{bytes.Repeat([]byte{0x33}, 32)}}},
+		}
+		for _, f := range selective {
+			c, e := client.CountLogs(ctx, &indexerv2.CountLogsRequest{Filter: f})
+			if e != nil || c.Count != 3 {
+				t.Fatalf("CountLogs(%v) = %v, %v; want 3", f, c, e)
+			}
+			l, e := client.ListLogs(ctx, &indexerv2.ListLogsRequest{Filter: f})
+			if e != nil || len(l.Logs) != 3 {
+				t.Fatalf("ListLogs(%v) = %d logs, %v; want 3", f, len(l.GetLogs()), e)
+			}
+		}
+		// A present selector with no entries still matches nothing.
+		c, e := client.CountLogs(ctx, &indexerv2.CountLogsRequest{Filter: &indexerv2.LogFilter{Addresses: &indexerv2.AddressSet{}}})
+		if e != nil || c.Count != 0 {
+			t.Fatalf("empty address set = %v, %v; want 0", c, e)
+		}
+	})
 	t.Run("count_over_budget_is_error", func(t *testing.T) {
 		ctx := reset(t)
 		_, e := h.pool.Exec(ctx, `INSERT INTO transactions(hash,block_number,tx_index,from_address,value,gas_used,gas_price,status) SELECT '0x'||lpad(to_hex(100000+n),64,'0'),5,n,'0xaaa0000000000000000000000000000000000001',1,1,1,1 FROM generate_series(1,20001) n`)

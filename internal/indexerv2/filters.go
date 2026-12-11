@@ -258,6 +258,33 @@ func validateLog(f *pb.LogFilter) error {
 	}
 	return validateRange(f.BlockRange, nil)
 }
+
+// logTopicColumns are the log topic columns, in topic order.
+var logTopicColumns = [4]string{"r.topic0", "r.topic1", "r.topic2", "r.topic3"}
+
+// logSourceWhere pushes the log filter's exact predicates into SQL, so the
+// address and topic indexes narrow the candidates and the scan budget counts
+// matching rows, not every log a selective filter walks. Addresses and
+// topics are stored lowercase, the form hexString writes. matchesLog still
+// checks every predicate on the rows that come back.
+func logSourceWhere(f *pb.LogFilter) (string, []any) {
+	w := &sqlArgs{}
+	if s := f.GetAddresses(); s != nil {
+		w.conditions = append(w.conditions, "r.address=ANY("+w.add(addressTexts(s))+"::text[])")
+	}
+	for i, s := range []*pb.HashSet{f.GetTopic0(), f.GetTopic1(), f.GetTopic2(), f.GetTopic3()} {
+		if s != nil {
+			w.conditions = append(w.conditions, logTopicColumns[i]+"=ANY("+w.add(hashTexts(s))+"::text[])")
+		}
+	}
+	if h := f.GetTransactionHash(); h != nil {
+		w.conditions = append(w.conditions, "r.tx_hash="+w.add(hexString(h)))
+	}
+	if f != nil && f.BlockNumber != nil {
+		w.conditions = append(w.conditions, "r.block_number="+w.add(int64(*f.BlockNumber)))
+	}
+	return w.where()
+}
 func matchesLog(f *pb.LogFilter, r *pb.Log) bool {
 	if f == nil {
 		return true

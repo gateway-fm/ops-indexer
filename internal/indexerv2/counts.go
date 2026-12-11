@@ -87,10 +87,7 @@ func (s *Service) CountLogs(ctx context.Context, r *pb.CountLogsRequest) (*pb.Co
 		return nil, e
 	}
 	q := query{family: "logs", blocks: r.GetFilter().GetBlockRange(), match: func(m proto.Message) bool { return matchesLog(r.Filter, m.(*pb.Log)) }}
-	if h := r.GetFilter().GetTransactionHash(); h != nil {
-		q.where = "r.tx_hash=@1@"
-		q.args = []any{hexString(h)}
-	}
+	q.where, q.args = logSourceWhere(r.GetFilter())
 	return s.count(ctx, r, r.Read, q)
 }
 func (s *Service) CountTokenTransfers(ctx context.Context, r *pb.CountTokenTransfersRequest) (*pb.CountResponse, error) {

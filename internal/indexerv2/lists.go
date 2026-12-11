@@ -84,10 +84,7 @@ func (s *Service) ListLogs(ctx context.Context, r *pb.ListLogsRequest) (*pb.List
 	defer v.close()
 	q := query{family: "logs", page: r.Page, blocks: r.GetFilter().GetBlockRange(), times: nil, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}
 	q.match = func(m proto.Message) bool { return matchesLog(r.Filter, m.(*pb.Log)) }
-	if h := r.GetFilter().GetTransactionHash(); h != nil {
-		q.where = "r.tx_hash=@1@"
-		q.args = []any{hexString(h)}
-	}
+	q.where, q.args = logSourceWhere(r.GetFilter())
 	rows, p, e := v.scan(q, false)
 	if e != nil {
 		return nil, e
