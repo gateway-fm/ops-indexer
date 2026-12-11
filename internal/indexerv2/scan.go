@@ -237,6 +237,9 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 			found = append(found, nil)
 		}
 	}
+	// Close before Err: after a page or budget break, closing drains the unread
+	// rows, and a statement timeout during that drain surfaces only afterwards.
+	rows.Close()
 	if e = rows.Err(); e != nil {
 		if count && !q.retain {
 			return nil, nil, countError(s.ctx, e)
