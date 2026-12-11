@@ -976,6 +976,24 @@ INSERT INTO token_balances_current(token_address,address,block_number,balance) V
 			t.Fatalf("counterparties = %v, want [%s]", got, aggPeer)
 		}
 	})
+	t.Run("counterparties_skip_constructor_created_contracts", func(t *testing.T) {
+		ctx := reset(t)
+		const deployed, child = "0x2220000000000000000000000000000000000008", "0x3330000000000000000000000000000000000009"
+		creation := "0x" + strings.Repeat("72", 32)
+		_, e := h.pool.Exec(ctx, `INSERT INTO transactions(hash,block_number,tx_index,from_address,to_address,value,gas_used,gas_price,status) VALUES($1,5,30001,$2,NULL,0,1,1,1)`, creation, aggTarget)
+		if e != nil {
+			t.Fatal(e)
+		}
+		// The deployment's constructor creates a second contract: same creation
+		// hash and block, created by the deployed contract, not by the sender.
+		_, e = h.pool.Exec(ctx, `INSERT INTO contracts(address,bytecode,creator,creation_tx,block_number) VALUES($1,'0x',$3,$4,5),($2,'0x',$1,$4,5)`, deployed, child, aggTarget, creation)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if got := aggCounterparties(t, ctx); !reflect.DeepEqual(got, []string{deployed}) {
+			t.Fatalf("counterparties = %v, want [%s] (not the constructor-created contract)", got, deployed)
+		}
+	})
 	t.Run("count_over_budget_is_error", func(t *testing.T) {
 		ctx := reset(t)
 		_, e := h.pool.Exec(ctx, `INSERT INTO transactions(hash,block_number,tx_index,from_address,value,gas_used,gas_price,status) SELECT '0x'||lpad(to_hex(100000+n),64,'0'),5,n,'0xaaa0000000000000000000000000000000000001',1,1,1,1 FROM generate_series(1,20001) n`)

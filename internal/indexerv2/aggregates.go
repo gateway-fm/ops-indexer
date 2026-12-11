@@ -134,7 +134,11 @@ func (s *Service) ListCounterparties(ctx context.Context, r *pb.ListCounterparti
 		for h := range creations {
 			hs = append(hs, h)
 		}
-		cr, e := v.tx.Query(v.ctx, `SELECT left(address,43),creation_tx,block_number FROM contracts WHERE creation_tx=ANY($1::text[]) ORDER BY address COLLATE "C" LIMIT 20001`, hs)
+		// A constructor can create more contracts in the same transaction: they
+		// share its hash and block but were created by the deployed contract.
+		// Only the contract the sender created is the transaction's destination,
+		// as in the transaction fact's contract_address.
+		cr, e := v.tx.Query(v.ctx, `SELECT left(address,43),creation_tx,block_number,creator FROM contracts WHERE creation_tx=ANY($1::text[]) ORDER BY address COLLATE "C" LIMIT 20001`, hs)
 		if e != nil {
 			return nil, mapError(v.ctx, e)
 		}
@@ -150,14 +154,14 @@ func (s *Service) ListCounterparties(ctx context.Context, r *pb.ListCounterparti
 				cr.Close()
 				return nil, budget()
 			}
-			var a, h string
+			var a, h, creator string
 			var b int64
-			if e = cr.Scan(&a, &h, &b); e != nil {
+			if e = cr.Scan(&a, &h, &b, &creator); e != nil {
 				cr.Close()
 				return nil, mapError(v.ctx, e)
 			}
 			t := creations[h]
-			if t == nil || b < 0 || uint64(b) != t.Key.BlockNumber {
+			if t == nil || b < 0 || uint64(b) != t.Key.BlockNumber || creator != hexString(t.From) {
 				continue
 			}
 			address, e := decodeHex(a, 20)
