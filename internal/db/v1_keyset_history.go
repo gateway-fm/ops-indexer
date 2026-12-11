@@ -23,8 +23,22 @@ type V1TransactionFilter struct {
 	RetainedTotal            bool
 }
 
+// v1TxColumns are the columns the V1 transaction lists read.
+const v1TxColumns = `t.hash,t.block_number,t.block_timestamp,t.tx_index,t.from_address,t.to_address,t.value::text,t.gas_used,t.gas_price,t.gas_limit,t.max_fee_per_gas,t.max_priority_fee_per_gas,t.nonce,t.tx_type,t.input_data,t.status,t.error,t.revert_reason,t.created_at,t.categories`
+
+// v1TxFeedOrder is the V1 transaction feed order, newest first. The hash
+// tiebreak compares in the C collation so idx_v2_transactions_seek serves the
+// order and the cursor seek. (block_number, tx_index) identifies a
+// transaction, so the tiebreak never decides the order, and hashes are
+// lowercase hex, which sorts the same in every collation.
+var v1TxFeedOrder = []v1Order{v1Desc("t.block_number", "bigint"), v1Desc("t.tx_index", "int"), v1Desc(`t.hash COLLATE "C"`, "text")}
+
+// v1TxInBlockOrder orders the transactions of one block: the same index read
+// backwards.
+var v1TxInBlockOrder = []v1Order{v1Asc("t.tx_index", "int"), v1Asc(`t.hash COLLATE "C"`, "text")}
+
 func (d *DB) V1Transactions(ctx context.Context, f V1TransactionFilter, p V1PageInput) (V1PageResult[types.Transaction], error) {
-	q := v1Query[types.Transaction]{columns: `t.hash,t.block_number,t.block_timestamp,t.tx_index,t.from_address,t.to_address,t.value::text,t.gas_used,t.gas_price,t.gas_limit,t.max_fee_per_gas,t.max_priority_fee_per_gas,t.nonce,t.tx_type,t.input_data,t.status,t.error,t.revert_reason,t.created_at,t.categories`, from: "transactions t", history: "t.block_number", order: []v1Order{v1Desc("t.block_number", "bigint"), v1Desc("t.tx_index", "int"), v1Desc("t.hash", "text")}, scan: scanTransactionsWithCategories, key: func(t types.Transaction) []string { return []string{v1U(t.BlockNumber), v1I(t.TxIndex), t.Hash} }, block: func(t types.Transaction) uint64 { return t.BlockNumber }}
+	q := v1Query[types.Transaction]{columns: v1TxColumns, from: "transactions t", history: "t.block_number", order: v1TxFeedOrder, scan: scanTransactionsWithCategories, key: func(t types.Transaction) []string { return []string{v1U(t.BlockNumber), v1I(t.TxIndex), t.Hash} }, block: func(t types.Transaction) uint64 { return t.BlockNumber }}
 	q.skipTotal = !f.GlobalTotal && !f.RetainedTotal
 	if len(d.HiddenTxTypes) > 0 {
 		q.add("NOT(t.tx_type=ANY($%d::int[]))", d.HiddenTxTypes)
@@ -46,13 +60,13 @@ func (d *DB) V1Transactions(ctx context.Context, f V1TransactionFilter, p V1Page
 		q.add("t.block_number=$%d", *f.Block)
 		q.lower = *f.Block
 		q.upper = *f.Block + 1
-		q.order = []v1Order{v1Asc("t.tx_index", "int"), v1Asc("t.hash", "text")}
+		q.order = v1TxInBlockOrder
 		q.key = func(t types.Transaction) []string { return []string{v1I(t.TxIndex), t.Hash} }
 	}
 	if f.Hash != "" {
 		q.blockHash = f.Hash
 		q.add("EXISTS(SELECT 1 FROM blocks b WHERE b.hash=$%d AND b.number=t.block_number)", f.Hash)
-		q.order = []v1Order{v1Asc("t.tx_index", "int"), v1Asc("t.hash", "text")}
+		q.order = v1TxInBlockOrder
 		q.key = func(t types.Transaction) []string { return []string{v1I(t.TxIndex), t.Hash} }
 	}
 	if f.TimeFrom != nil {
@@ -162,7 +176,7 @@ const v1AddressFeedQuery = `
 		 WHERE (t.block_number, t.tx_index) < ($2, $3) AND t.block_number >= $5
 		 ORDER BY t.block_number DESC, t.tx_index DESC LIMIT $4)
 	) t
-	ORDER BY t.block_number DESC, t.tx_index DESC, t.hash DESC LIMIT $4`
+	ORDER BY t.block_number DESC, t.tx_index DESC, t.hash COLLATE "C" DESC LIMIT $4`
 
 const v1AddressFeedCols = `t.hash,t.block_number,t.block_timestamp,t.tx_index,t.from_address,t.to_address,t.value::text,t.gas_used,t.gas_price,t.gas_limit,t.max_fee_per_gas,t.max_priority_fee_per_gas,t.nonce,t.tx_type,t.input_data,t.status,t.error,t.revert_reason,t.created_at,t.categories`
 

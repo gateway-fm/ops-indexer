@@ -1,6 +1,8 @@
 -- Stable seek keys for the existing V1 catalog and feed orderings. The
--- block-first history indexes propagate to range partitions.
-CREATE INDEX IF NOT EXISTS idx_v1_tx_feed ON transactions(block_number DESC,tx_index DESC,hash DESC);
+-- block-first history indexes propagate to range partitions. The V1
+-- transaction feed is served by 040's idx_v2_transactions_seek: it breaks
+-- ties on hash in the C collation, and (block_number, tx_index) already
+-- identifies a transaction, so that tiebreak never changes the order.
 CREATE INDEX IF NOT EXISTS idx_v1_internal_feed ON internal_transactions(block_number DESC,id DESC,tx_hash DESC,trace_address DESC);
 CREATE INDEX IF NOT EXISTS idx_v1_tokens_catalog ON tokens(holder_count DESC,address ASC);
 -- No catalog index on address_stats(tx_count): tx_count changes with every
