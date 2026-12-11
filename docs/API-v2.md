@@ -256,7 +256,11 @@ is authorized separately from exact count computation.
 Migration 038 creates singleton `indexer_dataset_metadata`, with a random UUID
 `dataset_epoch`, decimal `chain_id` and 32-byte `genesis_hash`. Node-derived
 identity must be initialized before V2 traffic; a conflicting identity is not
-silently accepted. Restarts preserve the epoch. Wipes and FORCE_REINDEX rotate
+silently accepted. At startup the indexer reads the chain ID and genesis from
+the configured node. A verified conflict with the indexed dataset stops the
+process. When the node cannot answer yet, the indexer retries every 15 s while
+V2 calls return `UNAVAILABLE / INDEXER_BEHIND`; ingest and the V1 API run
+meanwhile. Restarts preserve the epoch. Wipes and FORCE_REINDEX rotate
 the epoch atomically before destructive data changes can be served.
 
 A backup restore must rotate the epoch while API traffic is disabled, then

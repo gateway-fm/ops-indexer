@@ -219,19 +219,10 @@ func main() {
 		if !afterStartWipe() {
 			return
 		}
-		identityCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		if err := initializeDatasetIdentity(identityCtx, database, rpcClient); err != nil {
-			stop.fail("configured node does not establish the indexed dataset identity", err)
-			return
-		}
-		if cfg.StartBlock == 0 {
-			if err := initializeGenesis(identityCtx, database, rpcClient); err != nil {
-				stop.fail("configured node does not establish the genesis header", err)
-				return
-			}
-		}
-		datasetReady.Store(true)
+		// A verified mismatch stops the process; unavailable identity data keeps
+		// the v2 reads closed and is retried, while ingest and v1 run as before.
+		establishDatasetIdentity(ctx, database, rpcClient, cfg.StartBlock, func() { datasetReady.Store(true) }, stop.fail,
+			30*time.Second, 15*time.Second)
 	}()
 
 	// The checks wait for the startup reconcile and the start's wipe like the ledger and retention: the address
