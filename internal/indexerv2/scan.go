@@ -2,6 +2,7 @@ package indexerv2
 
 import (
 	"fmt"
+	"github.com/jackc/pgx/v5"
 	"math"
 	"math/big"
 	"strings"
@@ -149,20 +150,6 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 		return nil, nil, e
 	}
 	asc := q.page.GetOrder() == pb.Order_ORDER_ASCENDING
-	if kv != nil {
-		ps := make([]string, len(kv))
-		for i, v := range kv {
-			ps[i] = add(v)
-		}
-		op := "<"
-		if asc {
-			op = ">"
-		}
-		where = append(where, "("+strings.Join(d.order, ",")+")"+op+"("+strings.Join(ps, ",")+")")
-	}
-	if len(where) == 0 {
-		where = []string{"TRUE"}
-	}
 	ordering := make([]string, len(d.order))
 	for i, o := range d.order {
 		ordering[i] = o + " DESC"
@@ -170,15 +157,27 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 			ordering[i] = o + " ASC"
 		}
 	}
-	sql := "SELECT " + d.columns + " FROM " + d.table + " WHERE " + strings.Join(where, " AND ") + " ORDER BY " + strings.Join(ordering, ",") + " LIMIT 20001"
-	rows, e := s.tx.Query(s.ctx, sql, args...)
-	if e != nil {
-		if count && !q.retain {
-			return nil, nil, countError(s.ctx, e)
+	// statement reads at most limit rows after the key values kv.
+	statement := func(kv []any, limit int) (string, []any) {
+		w := append([]string(nil), where...)
+		a := append([]any(nil), args...)
+		if kv != nil {
+			ps := make([]string, len(kv))
+			for i, v := range kv {
+				a = append(a, v)
+				ps[i] = fmt.Sprintf("$%d", len(a))
+			}
+			op := "<"
+			if asc {
+				op = ">"
+			}
+			w = append(w, "("+strings.Join(d.order, ",")+")"+op+"("+strings.Join(ps, ",")+")")
 		}
-		return nil, nil, mapError(s.ctx, e)
+		if len(w) == 0 {
+			w = []string{"TRUE"}
+		}
+		return "SELECT " + d.columns + " FROM " + d.table + " WHERE " + strings.Join(w, " AND ") + " ORDER BY " + strings.Join(ordering, ",") + fmt.Sprintf(" LIMIT %d", limit), a
 	}
-	defer rows.Close()
 	size := q.page.GetPageSize()
 	if size == 0 {
 		size = 25
@@ -189,63 +188,111 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 	if count {
 		size = maxRows + 1
 	}
+	// A page reads what it needs. When SQL decides every predicate, page_size+1
+	// rows settle the page. A count reads up to its budget in one statement. A
+	// Go matcher can reject rows, so its page reads keyset batches that start
+	// small and double: rows read but not used never exceed one batch, and
+	// closing a statement drains at most that.
+	limit, grow := max(int(size)+1, scanFirstBatch), true
+	switch {
+	case count:
+		limit, grow = maxRows+1, false
+	case q.match == nil:
+		limit, grow = int(size)+1, false
+	}
 	found := []proto.Message{}
 	scanned := 0
 	var last *pb.Key
-	for rows.Next() {
-		if e := s.ctx.Err(); e != nil {
+	// consume reads one statement's rows until the page or the budget stops it.
+	consume := func(rows pgx.Rows) (read int, stop bool, err error) {
+		for rows.Next() {
+			if e := s.ctx.Err(); e != nil {
+				return read, true, mapError(s.ctx, e)
+			}
+			if scanned >= maxRows || s.scanned >= maxRows {
+				if count {
+					if q.retain {
+						return read, true, budget()
+					}
+					return read, true, failureCount()
+				}
+				p.NextStartAfter = last
+				p.EndedAt = pb.EndedAt_ENDED_AT_UNSPECIFIED
+				return read, true, nil
+			}
+			if !count && len(found) >= int(size) {
+				p.NextStartAfter = last
+				p.EndedAt = pb.EndedAt_ENDED_AT_UNSPECIFIED
+				return read, true, nil
+			}
+			m, key, e := rowFact(rows, q.family)
+			if e != nil {
+				return read, true, e
+			}
+			read++
+			scanned++
+			s.scanned++
+			if q.searchKind != 0 {
+				key = &pb.Key{Value: &pb.Key_Search{Search: searchResult(q.searchKind, m).Key}}
+			}
+			last = key
+			if q.onScanned != nil {
+				q.onScanned(key)
+			}
+			if q.match != nil && !q.match(m) {
+				continue
+			}
+			if !count || q.retain {
+				if e = s.charge(m); e != nil {
+					return read, true, e
+				}
+				found = append(found, m)
+			} else {
+				found = append(found, nil)
+			}
+		}
+		return read, false, nil
+	}
+	for {
+		sql, a := statement(kv, limit)
+		rows, e := s.tx.Query(s.ctx, sql, a...)
+		if e != nil {
+			if count && !q.retain {
+				return nil, nil, countError(s.ctx, e)
+			}
 			return nil, nil, mapError(s.ctx, e)
 		}
-		if scanned >= maxRows || s.scanned >= maxRows {
-			if count {
-				if q.retain {
-					return nil, nil, budget()
-				}
-				return nil, nil, failureCount()
+		read, stop, ferr := consume(rows)
+		// Close before Err: closing drains unread rows, and a statement timeout
+		// during that drain surfaces only afterwards.
+		rows.Close()
+		if ferr != nil {
+			return nil, nil, ferr
+		}
+		if e = rows.Err(); e != nil {
+			if count && !q.retain {
+				return nil, nil, countError(s.ctx, e)
 			}
-			p.NextStartAfter = last
-			p.EndedAt = pb.EndedAt_ENDED_AT_UNSPECIFIED
+			return nil, nil, mapError(s.ctx, e)
+		}
+		if stop || read < limit {
 			break
 		}
-		if !count && len(found) >= int(size) {
-			p.NextStartAfter = last
-			p.EndedAt = pb.EndedAt_ENDED_AT_UNSPECIFIED
-			break
-		}
-		m, key, e := rowFact(rows, q.family)
-		if e != nil {
+		if kv, e = position(last); e != nil {
 			return nil, nil, e
 		}
-		scanned++
-		s.scanned++
-		if q.searchKind != 0 {
-			key = &pb.Key{Value: &pb.Key_Search{Search: searchResult(q.searchKind, m).Key}}
+		if grow {
+			limit = min(limit*2, scanMaxBatch)
 		}
-		last = key
-		if q.onScanned != nil {
-			q.onScanned(key)
-		}
-		if q.match != nil && !q.match(m) {
-			continue
-		}
-		if !count || q.retain {
-			if e = s.charge(m); e != nil {
-				return nil, nil, e
-			}
-			found = append(found, m)
-		} else {
-			found = append(found, nil)
-		}
-	}
-	// Close before Err: after a page or budget break, closing drains the unread
-	// rows, and a statement timeout during that drain surfaces only afterwards.
-	rows.Close()
-	if e = rows.Err(); e != nil {
-		if count && !q.retain {
-			return nil, nil, countError(s.ctx, e)
-		}
-		return nil, nil, mapError(s.ctx, e)
 	}
 	return found, p, nil
 }
+
+// scanFirstBatch and scanMaxBatch bound the keyset batches of a page whose
+// predicates are partly checked in Go.
+const (
+	scanFirstBatch = 64
+	scanMaxBatch   = 4096
+)
+
 func failureCount() error { return failure(codes.ResourceExhausted, "COUNT_BUDGET_EXCEEDED") }
