@@ -937,6 +937,45 @@ INSERT INTO token_balances_current(token_address,address,block_number,balance) V
 			t.Fatalf("empty address set = %v, %v; want 0", c, e)
 		}
 	})
+	const aggTarget, aggPeer = "0xfff0000000000000000000000000000000000006", "0x1110000000000000000000000000000000000007"
+	aggHex := func(b []byte) string { return "0x" + hex.EncodeToString(b) }
+	aggTargets := &indexerv2.AddressSet{Addresses: [][]byte{v2Address(aggTarget[2:])}}
+	aggCounterparties := func(t *testing.T, ctx context.Context) []string {
+		t.Helper()
+		c, e := client.ListCounterparties(ctx, &indexerv2.ListCounterpartiesRequest{Targets: aggTargets})
+		if e != nil {
+			t.Fatalf("ListCounterparties: %v", e)
+		}
+		var got []string
+		for _, cp := range c.Counterparties {
+			got = append(got, aggHex(cp.Key.Address))
+		}
+		return got
+	}
+	t.Run("aggregates_narrow_targets_in_sql", func(t *testing.T) {
+		ctx := reset(t)
+		// 20,001 transactions between other addresses, then the target's one:
+		// the target's rows, not the range, are what the scan budget counts.
+		_, e := h.pool.Exec(ctx, `INSERT INTO transactions(hash,block_number,tx_index,from_address,to_address,value,gas_used,gas_price,status) SELECT '0x'||lpad(to_hex(200000+n),64,'0'),5,n,'0xddd0000000000000000000000000000000000004','0xeee0000000000000000000000000000000000005',1,1,1,1 FROM generate_series(1,20001) n`)
+		if e != nil {
+			t.Fatal(e)
+		}
+		call := "0x" + strings.Repeat("71", 32)
+		_, e = h.pool.Exec(ctx, `INSERT INTO transactions(hash,block_number,tx_index,from_address,to_address,value,gas_used,gas_price,status) VALUES($1,5,30000,$2,$3,1,1,1,1)`, call, aggTarget, aggPeer)
+		if e != nil {
+			t.Fatal(e)
+		}
+		f, e := client.BatchFirstActivity(ctx, &indexerv2.BatchFirstActivityRequest{Targets: aggTargets})
+		if e != nil {
+			t.Fatalf("BatchFirstActivity: %v", e)
+		}
+		if w := f.Activities[0].GetTransaction(); w == nil || aggHex(w.Key.Hash) != call {
+			t.Fatalf("first activity = %v, want %s", w, call)
+		}
+		if got := aggCounterparties(t, ctx); !reflect.DeepEqual(got, []string{aggPeer}) {
+			t.Fatalf("counterparties = %v, want [%s]", got, aggPeer)
+		}
+	})
 	t.Run("count_over_budget_is_error", func(t *testing.T) {
 		ctx := reset(t)
 		_, e := h.pool.Exec(ctx, `INSERT INTO transactions(hash,block_number,tx_index,from_address,value,gas_used,gas_price,status) SELECT '0x'||lpad(to_hex(100000+n),64,'0'),5,n,'0xaaa0000000000000000000000000000000000001',1,1,1,1 FROM generate_series(1,20001) n`)

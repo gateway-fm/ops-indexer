@@ -32,6 +32,7 @@ func (s *Service) BatchFirstActivity(ctx context.Context, r *pb.BatchFirstActivi
 		t := m.(*pb.Transaction)
 		return addressMatch(r.Targets, t.From, t.To) && matchesTx(r.Filter, t)
 	}}
+	q.where, q.args = targetsTxWhere(r.Targets, r.Filter)
 	rows, p, e := v.scan(q, true)
 	if e != nil {
 		return nil, e
@@ -84,6 +85,7 @@ func (s *Service) ListCounterparties(ctx context.Context, r *pb.ListCounterparti
 		t := m.(*pb.Transaction)
 		return addressMatch(r.Targets, t.From, t.To) && matchesTx(&pb.TransactionFilter{TimeRange: r.TimeRange}, t)
 	}}
+	q.where, q.args = targetsTxWhere(r.Targets, nil)
 	rows, p, e := v.scan(q, true)
 	if e != nil {
 		return nil, e

@@ -259,6 +259,22 @@ func validateLog(f *pb.LogFilter) error {
 	return validateRange(f.BlockRange, nil)
 }
 
+// targetsTxWhere narrows a transaction scan to the rows an aggregate's targets
+// sent or received, the addresses its matcher compares, and adds the filter's
+// own SQL predicates. The sender and recipient indexes then bound the scan
+// budget by the targets' rows instead of every transaction in the range.
+// A creation's To is empty, so creations are admitted only by sender.
+func targetsTxWhere(targets *pb.AddressSet, f *pb.TransactionFilter) (string, []any) {
+	where, args := txSourceWhere(f)
+	args = append(args, addressTexts(targets))
+	p := fmt.Sprintf("@%d@", len(args))
+	cond := "(r.from_address=ANY(" + p + "::text[]) OR r.to_address=ANY(" + p + "::text[]))"
+	if where == "" {
+		return cond, args
+	}
+	return where + " AND " + cond, args
+}
+
 // logTopicColumns are the log topic columns, in topic order.
 var logTopicColumns = [4]string{"r.topic0", "r.topic1", "r.topic2", "r.topic3"}
 
