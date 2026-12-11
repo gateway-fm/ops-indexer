@@ -1,0 +1,391 @@
+package indexerv2
+
+import (
+	"bytes"
+	"fmt"
+	"math"
+	"strings"
+
+	pb "github.com/gateway-fm/chain-indexer/gen/go/chain_indexer/v2"
+)
+
+func addresses(s *pb.AddressSet) error {
+	if s == nil {
+		return nil
+	}
+	if len(s.Addresses) > maxSet {
+		return invalid("FILTER_SET_TOO_LARGE")
+	}
+	for _, a := range s.Addresses {
+		if len(a) != 20 {
+			return invalid("INVALID_FILTER")
+		}
+	}
+	return nil
+}
+func hashes(s *pb.HashSet) error {
+	if s == nil {
+		return nil
+	}
+	if len(s.Hashes) > maxSet {
+		return invalid("FILTER_SET_TOO_LARGE")
+	}
+	for _, a := range s.Hashes {
+		if len(a) != 32 {
+			return invalid("INVALID_FILTER")
+		}
+	}
+	return nil
+}
+func addressMatch(s *pb.AddressSet, vs ...[]byte) bool {
+	if s == nil {
+		return true
+	}
+	for _, a := range s.Addresses {
+		for _, v := range vs {
+			if bytes.Equal(a, v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+func hashMatch(s *pb.HashSet, b []byte) bool {
+	if s == nil {
+		return true
+	}
+	for _, a := range s.Hashes {
+		if bytes.Equal(a, b) {
+			return true
+		}
+	}
+	return false
+}
+func validateTx(f *pb.TransactionFilter) error {
+	if f == nil {
+		return nil
+	}
+	for _, s := range []*pb.AddressSet{f.AnyParty, f.From, f.To, f.MatchAny.GetFrom(), f.MatchAny.GetTo()} {
+		if e := addresses(s); e != nil {
+			return e
+		}
+	}
+	if f.TransactionHash != nil && len(f.TransactionHash) != 32 {
+		return invalid("INVALID_FILTER")
+	}
+	for _, s := range []*pb.HashSet{f.TransactionHashes, f.MatchAny.GetTransactionHashes()} {
+		if e := hashes(s); e != nil {
+			return e
+		}
+	}
+	if f.TransactionTypes != nil && len(f.TransactionTypes.Types) > maxSet {
+		return invalid("FILTER_SET_TOO_LARGE")
+	}
+	if d := f.Destinations; d != nil {
+		if len(d.Intervals)+len(d.Creations) > maxPredicates {
+			return invalid("FILTER_SET_TOO_LARGE")
+		}
+		for _, i := range d.Intervals {
+			if i == nil || len(i.ToAddress) != 20 || i.From == nil || i.To == nil || i.From.BlockNumber > math.MaxInt64 || i.To.BlockNumber > math.MaxInt64 || positionLess(i.To, i.From) {
+				return invalid("INVALID_FILTER")
+			}
+		}
+		for _, c := range d.Creations {
+			if c == nil || c.Transaction == nil || len(c.Transaction.Hash) != 32 || c.Transaction.BlockNumber > math.MaxInt64 {
+				return invalid("INVALID_FILTER")
+			}
+		}
+	}
+	return validateRange(f.BlockRange, f.TimeRange)
+}
+func validateRange(b *pb.BlockRange, t *pb.TimeRange) error {
+	if b != nil && (b.FromBlock != nil && *b.FromBlock > math.MaxInt64 || b.ToBlock != nil && *b.ToBlock > math.MaxInt64 || b.FromBlock != nil && b.ToBlock != nil && *b.FromBlock > *b.ToBlock) {
+		return invalid("INVALID_FILTER")
+	}
+	if t != nil && (t.FromTimestamp != nil && *t.FromTimestamp > math.MaxInt64 || t.ToTimestamp != nil && *t.ToTimestamp > math.MaxInt64 || t.FromTimestamp != nil && t.ToTimestamp != nil && *t.FromTimestamp > *t.ToTimestamp) {
+		return invalid("INVALID_FILTER")
+	}
+	return nil
+}
+func positionLess(a, b *pb.TransactionPosition) bool {
+	return a.BlockNumber < b.BlockNumber || a.BlockNumber == b.BlockNumber && a.TransactionIndex < b.TransactionIndex
+}
+
+// sqlArgs collects SQL parameters as @n@ placeholders for snapshot.scan.
+type sqlArgs struct {
+	conditions []string
+	args       []any
+}
+
+func (w *sqlArgs) add(v any) string {
+	w.args = append(w.args, v)
+	return fmt.Sprintf("@%d@", len(w.args))
+}
+func (w *sqlArgs) where() (string, []any) { return strings.Join(w.conditions, " AND "), w.args }
+
+// Addresses are stored lowercase (migration 005), the form hexString writes.
+func addressTexts(s *pb.AddressSet) []string {
+	out := make([]string, 0, len(s.Addresses))
+	for _, a := range s.Addresses {
+		out = append(out, hexString(a))
+	}
+	return out
+}
+
+func hashTexts(s *pb.HashSet) []string {
+	out := make([]string, 0, len(s.GetHashes()))
+	for _, h := range s.GetHashes() {
+		out = append(out, hexString(h))
+	}
+	return out
+}
+
+// txSourceWhere pushes exact hash and address predicates into SQL, so a hash
+// set is an index lookup and the scan budget counts matching rows, not every
+// raw row a sparse filter walks. A creation's contract address is a correlated
+// lookup, so any_party admits every creation. matchesTx still decides every
+// returned row exactly; SQL only narrows.
+func txSourceWhere(f *pb.TransactionFilter) (string, []any) {
+	w := &sqlArgs{}
+	if h := f.GetTransactionHash(); h != nil {
+		w.conditions = append(w.conditions, "r.hash="+w.add(hexString(h)))
+	}
+	if s := f.GetTransactionHashes(); s != nil {
+		w.conditions = append(w.conditions, "r.hash=ANY("+w.add(hashTexts(s))+"::text[])")
+	}
+	if s := f.GetAnyParty(); s != nil {
+		p := w.add(addressTexts(s))
+		w.conditions = append(w.conditions, "(r.from_address=ANY("+p+"::text[]) OR r.to_address=ANY("+p+"::text[]) OR r.to_address IS NULL)")
+	}
+	if s := f.GetFrom(); s != nil {
+		w.conditions = append(w.conditions, "r.from_address=ANY("+w.add(addressTexts(s))+"::text[])")
+	}
+	if s := f.GetTo(); s != nil {
+		w.conditions = append(w.conditions, "r.to_address=ANY("+w.add(addressTexts(s))+"::text[])")
+	}
+	if m := f.GetMatchAny(); m != nil {
+		var alternatives []string
+		if set := m.GetFrom(); len(set.GetAddresses()) > 0 {
+			alternatives = append(alternatives, "r.from_address=ANY("+w.add(addressTexts(set))+"::text[])")
+		}
+		if set := m.GetTo(); len(set.GetAddresses()) > 0 {
+			alternatives = append(alternatives, "r.to_address=ANY("+w.add(addressTexts(set))+"::text[])")
+		}
+		if set := m.GetTransactionHashes(); len(set.GetHashes()) > 0 {
+			alternatives = append(alternatives, "r.hash=ANY("+w.add(hashTexts(set))+"::text[])")
+		}
+		if len(alternatives) == 0 {
+			w.conditions = append(w.conditions, "FALSE")
+		} else {
+			w.conditions = append(w.conditions, "("+strings.Join(alternatives, " OR ")+")")
+		}
+	}
+	return w.where()
+}
+func matchesTx(f *pb.TransactionFilter, t *pb.Transaction) bool {
+	if f == nil {
+		return true
+	}
+	if !addressMatch(f.AnyParty, t.From, t.To, t.ContractAddress) || !addressMatch(f.From, t.From) || !addressMatch(f.To, t.To) {
+		return false
+	}
+	if m := f.MatchAny; m != nil &&
+		!(m.From != nil && addressMatch(m.From, t.From) ||
+			m.To != nil && addressMatch(m.To, t.To) ||
+			m.TransactionHashes != nil && hashMatch(m.TransactionHashes, t.Key.Hash)) {
+		return false
+	}
+	if f.TransactionHash != nil && !bytes.Equal(f.TransactionHash, t.Key.Hash) {
+		return false
+	}
+	if !hashMatch(f.TransactionHashes, t.Key.Hash) {
+		return false
+	}
+	if s := f.TransactionTypes; s != nil {
+		found := false
+		for _, n := range s.Types {
+			if n == t.GetTransactionType() {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	if r := f.TimeRange; r != nil {
+		if r.FromTimestamp != nil && t.BlockTimestamp < *r.FromTimestamp || r.ToTimestamp != nil && t.BlockTimestamp > *r.ToTimestamp {
+			return false
+		}
+	}
+	if d := f.Destinations; d != nil {
+		matched := false
+		p := &pb.TransactionPosition{BlockNumber: t.Key.BlockNumber, TransactionIndex: t.Key.TransactionIndex}
+		for _, i := range d.Intervals {
+			if bytes.Equal(t.To, i.ToAddress) && !positionLess(p, i.From) && positionLess(p, i.To) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			for _, c := range d.Creations {
+				if t.To == nil && c.Transaction.BlockNumber == t.Key.BlockNumber && c.Transaction.TransactionIndex == t.Key.TransactionIndex && bytes.Equal(c.Transaction.Hash, t.Key.Hash) {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+func validateLog(f *pb.LogFilter) error {
+	if f == nil {
+		return nil
+	}
+	if e := addresses(f.Addresses); e != nil {
+		return e
+	}
+	for _, s := range []*pb.HashSet{f.Topic0, f.Topic1, f.Topic2, f.Topic3} {
+		if e := hashes(s); e != nil {
+			return e
+		}
+	}
+	if f.TransactionHash != nil && len(f.TransactionHash) != 32 || f.BlockNumber != nil && *f.BlockNumber > math.MaxInt64 {
+		return invalid("INVALID_FILTER")
+	}
+	return validateRange(f.BlockRange, nil)
+}
+
+// targetsTxWhere narrows a transaction scan to the rows an aggregate's targets
+// sent or received, the addresses its matcher compares, and adds the filter's
+// own SQL predicates. The sender and recipient indexes then bound the scan
+// budget by the targets' rows instead of every transaction in the range.
+// A creation's To is empty, so creations are admitted only by sender.
+func targetsTxWhere(targets *pb.AddressSet, f *pb.TransactionFilter) (string, []any) {
+	where, args := txSourceWhere(f)
+	args = append(args, addressTexts(targets))
+	p := fmt.Sprintf("@%d@", len(args))
+	cond := "(r.from_address=ANY(" + p + "::text[]) OR r.to_address=ANY(" + p + "::text[]))"
+	if where == "" {
+		return cond, args
+	}
+	return where + " AND " + cond, args
+}
+
+// logTopicColumns are the log topic columns, in topic order.
+var logTopicColumns = [4]string{"r.topic0", "r.topic1", "r.topic2", "r.topic3"}
+
+// logSourceWhere pushes the log filter's exact predicates into SQL, so the
+// address and topic indexes narrow the candidates and the scan budget counts
+// matching rows, not every log a selective filter walks. Addresses and
+// topics are stored lowercase, the form hexString writes. matchesLog still
+// checks every predicate on the rows that come back.
+func logSourceWhere(f *pb.LogFilter) (string, []any) {
+	w := &sqlArgs{}
+	if s := f.GetAddresses(); s != nil {
+		w.conditions = append(w.conditions, "r.address=ANY("+w.add(addressTexts(s))+"::text[])")
+	}
+	for i, s := range []*pb.HashSet{f.GetTopic0(), f.GetTopic1(), f.GetTopic2(), f.GetTopic3()} {
+		if s != nil {
+			w.conditions = append(w.conditions, logTopicColumns[i]+"=ANY("+w.add(hashTexts(s))+"::text[])")
+		}
+	}
+	if h := f.GetTransactionHash(); h != nil {
+		w.conditions = append(w.conditions, "r.tx_hash="+w.add(hexString(h)))
+	}
+	if f != nil && f.BlockNumber != nil {
+		w.conditions = append(w.conditions, "r.block_number="+w.add(int64(*f.BlockNumber)))
+	}
+	return w.where()
+}
+func matchesLog(f *pb.LogFilter, r *pb.Log) bool {
+	if f == nil {
+		return true
+	}
+	return addressMatch(f.Addresses, r.Address) && hashMatch(f.Topic0, r.Topic0) && hashMatch(f.Topic1, r.Topic1) && hashMatch(f.Topic2, r.Topic2) && hashMatch(f.Topic3, r.Topic3) && (f.TransactionHash == nil || bytes.Equal(f.TransactionHash, r.TransactionHash)) && (f.BlockNumber == nil || *f.BlockNumber == r.Key.BlockNumber)
+}
+func validateTransfer(f *pb.TransferFilter) error {
+	if f == nil {
+		return nil
+	}
+	for _, s := range []*pb.AddressSet{f.AnyParty, f.From, f.To, f.Tokens} {
+		if e := addresses(s); e != nil {
+			return e
+		}
+	}
+	if f.TransactionHash != nil && len(f.TransactionHash) != 32 || f.BlockNumber != nil && *f.BlockNumber > math.MaxInt64 {
+		return invalid("INVALID_FILTER")
+	}
+	if f.TokenKind != nil && transferTokenKind(*f.TokenKind) == "" {
+		return invalid("INVALID_FILTER")
+	}
+	return validateRange(f.BlockRange, nil)
+}
+func transferTokenKind(kind pb.TokenKind) string {
+	switch kind {
+	case pb.TokenKind_TOKEN_KIND_ERC20:
+		return "ERC20"
+	case pb.TokenKind_TOKEN_KIND_ERC721:
+		return "ERC721"
+	case pb.TokenKind_TOKEN_KIND_ERC1155:
+		return "ERC1155"
+	default:
+		return ""
+	}
+}
+
+// List and Count narrow the same source population before seek/scan budgets.
+// The matching guard also checks the typed field on every returned fact.
+// transferSourceWhere pushes exact predicates into SQL; matchesTransfer
+// still decides every returned row.
+func transferSourceWhere(f *pb.TransferFilter) (string, []any) {
+	w := &sqlArgs{}
+	if s := f.GetAnyParty(); s != nil {
+		p := w.add(addressTexts(s))
+		w.conditions = append(w.conditions, "(r.from_address=ANY("+p+"::text[]) OR r.to_address=ANY("+p+"::text[]))")
+	}
+	if s := f.GetFrom(); s != nil {
+		w.conditions = append(w.conditions, "r.from_address=ANY("+w.add(addressTexts(s))+"::text[])")
+	}
+	if s := f.GetTo(); s != nil {
+		w.conditions = append(w.conditions, "r.to_address=ANY("+w.add(addressTexts(s))+"::text[])")
+	}
+	if s := f.GetTokens(); s != nil {
+		w.conditions = append(w.conditions, "r.token_address=ANY("+w.add(addressTexts(s))+"::text[])")
+	}
+	if f.GetTransactionHash() != nil {
+		w.conditions = append(w.conditions, "r.tx_hash="+w.add(hexString(f.GetTransactionHash())))
+	}
+	if f != nil && f.TokenKind != nil {
+		w.conditions = append(w.conditions, "r.token_type="+w.add(transferTokenKind(*f.TokenKind)))
+	}
+	return w.where()
+}
+func matchesTransfer(f *pb.TransferFilter, r *pb.TokenTransfer) bool {
+	if f == nil {
+		return true
+	}
+	return addressMatch(f.AnyParty, r.From, r.To) && addressMatch(f.From, r.From) && addressMatch(f.To, r.To) && addressMatch(f.Tokens, r.TokenAddress) && (f.TransactionHash == nil || bytes.Equal(f.TransactionHash, r.TransactionHash)) && (f.BlockNumber == nil || *f.BlockNumber == r.Key.BlockNumber) && (f.TokenKind == nil || transferTokenKind(*f.TokenKind) == r.TokenType)
+}
+func validateInternal(f *pb.InternalFilter) error {
+	if f == nil {
+		return nil
+	}
+	if e := addresses(f.AnyParty); e != nil {
+		return e
+	}
+	if f.TransactionHash != nil && len(f.TransactionHash) != 32 || f.BlockNumber != nil && *f.BlockNumber > math.MaxInt64 {
+		return invalid("INVALID_FILTER")
+	}
+	return validateRange(f.BlockRange, nil)
+}
+func matchesInternal(f *pb.InternalFilter, r *pb.InternalTransaction) bool {
+	if f == nil {
+		return true
+	}
+	return addressMatch(f.AnyParty, r.From, r.To) && (f.TransactionHash == nil || bytes.Equal(f.TransactionHash, r.Key.TransactionHash)) && (f.BlockNumber == nil || *f.BlockNumber == r.Key.BlockNumber)
+}
+func containsFold(s, q string) bool { return strings.Contains(strings.ToLower(s), strings.ToLower(q)) }
