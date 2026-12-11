@@ -71,11 +71,12 @@ message OffsetPageResponse {
 ```
 
 Continue with `next_cursor` for efficient sequential traversal. A page-only
-request walks keysets to the requested ordinal page, with a hard maximum of
-100 pages and 10,000 preceding rows. A deeper jump returns `ResourceExhausted`;
-it never substitutes page 1. Each SQL statement also has a five-second work
-limit. Page size uses the same configured cap as cursor lists; negative page
-or page size is invalid.
+request serves any ordinal page, as numbered pages always did: it skips the
+preceding rows on the server, so a deep page costs in proportion to its depth.
+A page past the end is empty; it never substitutes page 1. Each SQL statement
+has a five-second work limit; a page too deep to reach within it returns
+`ResourceExhausted`. Page size uses the same configured cap as cursor lists;
+negative page or page size is invalid.
 
 `total_items` retains the endpoint's existing count meaning. In particular,
 the unfiltered transaction and transfer feeds retain cumulative chain totals

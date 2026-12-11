@@ -6,13 +6,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
 
-var ErrV1PageBudget = errors.New("legacy numbered page exceeds the keyset walk budget; continue using next_cursor")
+var ErrV1PageBudget = errors.New("page size or offset out of range")
 var ErrV1BlockNotFound = errors.New("block hash not found")
 var ErrV1Cursor = errors.New("cursor does not belong to this source or has an invalid key")
 
@@ -148,7 +149,16 @@ func (q *v1Query[T]) page(ctx context.Context, tx pgx.Tx, where string, lower ui
 
 // pageSQL is the statement that reads up to limit rows after key.
 func (q *v1Query[T]) pageSQL(where string, lower uint64, key []string, limit int) (string, []any, error) {
+	return q.pageSQLAt(where, lower, key, limit, 0)
+}
+
+// pageSQLAt is pageSQL after skipping offset rows on the server, as numbered
+// pages always did. A source with its own fetch cannot skip on the server.
+func (q *v1Query[T]) pageSQLAt(where string, lower uint64, key []string, limit, offset int) (string, []any, error) {
 	if q.fetch != nil {
+		if offset > 0 {
+			return "", nil, fmt.Errorf("v1 page: offset on a fetch source")
+		}
 		return q.fetch(lower, q.upper, key, limit)
 	}
 	seek, args, err := q.seek(key)
@@ -156,7 +166,12 @@ func (q *v1Query[T]) pageSQL(where string, lower uint64, key []string, limit int
 		return "", nil, err
 	}
 	args = append(args, limit)
-	return "SELECT " + q.columns + " FROM " + q.from + " WHERE " + where + seek + " ORDER BY " + q.orderSQL() + fmt.Sprintf(" LIMIT $%d", len(args)), args, nil
+	sql := "SELECT " + q.columns + " FROM " + q.from + " WHERE " + where + seek + " ORDER BY " + q.orderSQL() + fmt.Sprintf(" LIMIT $%d", len(args))
+	if offset > 0 {
+		args = append(args, offset)
+		sql += fmt.Sprintf(" OFFSET $%d", len(args))
+	}
+	return sql, args, nil
 }
 
 func sameDirection(order []v1Order) bool {
@@ -171,8 +186,9 @@ func sameDirection(order []v1Order) bool {
 	return true
 }
 
-const v1LegacyMaxRows = 10000
-const v1LegacyMaxPages = 100
+// v1SkipStep is how many rows one statement reads while a numbered page on a
+// fetch source walks to its start.
+const v1SkipStep = 1000
 
 func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (out V1PageResult[T], err error) {
 	if in.Limit < 1 || in.Limit > 1000 {
@@ -184,8 +200,11 @@ func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (ou
 	if len(in.Position.Key) > 0 || in.Position.Terminal {
 		in.Page = in.Position.Page + 1
 	}
-	// Arithmetic is checked before a multiplication or any database work.
-	if in.Skip < 0 || in.Skip > v1LegacyMaxRows || (in.Position.Source == "" && (in.Page > v1LegacyMaxPages || in.Page-1 > v1LegacyMaxRows/in.Limit)) {
+	// Numbered pages serve every page the total advertises, as the deployed
+	// Explorer pages by number and never sends a cursor. Their cost is bounded
+	// by the statement and call deadlines, not by refusing deep pages. Page
+	// arrives as an int32 and Limit is at most 1000, so the product fits.
+	if in.Skip < 0 || in.Page > math.MaxInt32 {
 		return out, ErrV1PageBudget
 	}
 	tx, cleanup, err := d.BeginHistorySnapshot(ctx)
@@ -251,17 +270,18 @@ func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (ou
 		}
 	}
 	key := in.Position.Key
-	// Old page-number consumers walk complete keysets, with a hard work bound.
-	// No OFFSET, row_number, giant prefix query, or silent substitution of page1.
 	skip := in.Skip
 	if skip == 0 && in.Position.Source == "" {
 		skip = (in.Page - 1) * in.Limit
 	}
-	for skipped, steps := 0, 0; skipped < skip && in.Position.Source == ""; steps++ {
-		if steps >= v1LegacyMaxPages {
-			return out, ErrV1PageBudget
-		}
-		step := min(in.Limit, skip-skipped)
+	// A numbered page skips its preceding rows on the server, in the final read.
+	// A fetch source has no OFFSET: it walks complete keysets to the page start.
+	offset := 0
+	if in.Position.Source == "" && q.fetch == nil {
+		offset, skip = skip, 0
+	}
+	for skipped := 0; skipped < skip && in.Position.Source == ""; {
+		step := min(v1SkipStep, skip-skipped)
 		rows, e := q.page(ctx, tx, where, max(floor, q.lower), key, step)
 		if e != nil {
 			return out, e
@@ -283,7 +303,7 @@ func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (ou
 	}
 	// The last read goes out with the commit (and, for a history snapshot,
 	// the gate release) in one round trip.
-	sql, args, err := q.pageSQL(where, max(floor, q.lower), key, in.Limit+1)
+	sql, args, err := q.pageSQLAt(where, max(floor, q.lower), key, in.Limit+1, offset)
 	if err != nil {
 		return out, err
 	}

@@ -310,9 +310,18 @@ func TestV1ListKeysetsAllShippedResources(t *testing.T) {
 				if len(first) != 7 || !reflect.DeepEqual(page, continued) {
 					t.Fatalf("legacypage2 differs from cursor: %v vs%v", page, continued)
 				}
-				_, _, _, e = check.fetch(7, "", 101)
-				if status.Code(e) != codes.ResourceExhausted {
+				// Numbered pages stay open to every page the total advertises:
+				// page 101 at size 1 is the 101st row, past the end is empty.
+				deep, _, _, e := check.fetch(1, "", 101)
+				if e != nil {
 					t.Fatalf("deep page:%v", e)
+				}
+				if !reflect.DeepEqual(deep, reference[100:101]) {
+					t.Fatalf("page 101 = %v, want %v", deep, reference[100:101])
+				}
+				past, _, _, e := check.fetch(1, "", int32(check.want)+1)
+				if e != nil || len(past) != 0 {
+					t.Fatalf("page past the end = %v, %v", past, e)
 				}
 			}
 		})
