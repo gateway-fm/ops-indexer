@@ -196,6 +196,7 @@ func (d *DB) V1Logs(ctx context.Context, f V1LogFilter, p V1PageInput) (V1PageRe
 	q.blockRange(f.From, f.To)
 	if f.TxHash != "" {
 		q.add("tx_hash=$%d", f.TxHash)
+		q.txHash = f.TxHash
 		q.order = []v1Order{v1Asc("log_index", "int"), v1Asc("id", "bigint")}
 		q.key = func(t types.Log) []string { return []string{v1I(t.LogIndex), v1I64(t.ID)} }
 	}
@@ -221,6 +222,7 @@ func (d *DB) V1Transfers(ctx context.Context, f V1TransferFilter, p V1PageInput)
 	q.blockRange(f.From, f.To)
 	if f.TxHash != "" {
 		q.add("tx_hash=$%d", f.TxHash)
+		q.txHash = f.TxHash
 		q.order = []v1Order{v1Asc("log_index", "int"), v1Asc("id", "bigint")}
 		q.key = func(t types.TokenTransfer) []string { return []string{v1I(t.LogIndex), v1I64(t.ID)} }
 	}
@@ -261,6 +263,7 @@ func (d *DB) V1Internals(ctx context.Context, f V1InternalFilter, p V1PageInput)
 	}, block: func(t types.InternalTransaction) uint64 { return t.BlockNumber }}
 	if f.TxHash != "" {
 		q.add("tx_hash=$%d", f.TxHash)
+		q.txHash = f.TxHash
 		q.order = []v1Order{v1Asc("trace_address", "text"), v1Asc("tx_hash", "text"), v1Asc("id", "bigint")}
 		q.key = func(t types.InternalTransaction) []string { return []string{t.TraceAddress, t.TxHash, v1I64(t.ID)} }
 	}

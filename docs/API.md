@@ -76,8 +76,8 @@ gRPC clients commonly default to a 4 MiB receive limit.
 
 Every other filter keeps the default page size when unpaged. Pruning answers
 as it does for a first page: a block number below the floor returns
-`HISTORY_PRUNED` (a block hash below it, `NotFound`), and while anything is
-pruned a `by_tx_hash` list with no retained rows returns `HISTORY_PRUNED`.
+`HISTORY_PRUNED` (a block hash below it, `NotFound`); for `by_tx_hash` lists,
+see [History retention](#history-retention).
 
 ### Numbered-page compatibility
 
@@ -133,8 +133,11 @@ log index. Internal calls by transaction keep ascending trace address; their
 address feed keeps descending block/id, with hash/trace tie-breakers. Tokens sort
 by holder count descending then address ascending; addresses by transaction
 count descending then address ascending; holders by numeric balance descending
-then address ascending; NFT inventory by numeric token id ascending. Balances
-sort by token address; OP deposits by L1 block descending then L2 hash descending.
+then address ascending; NFT inventory by numeric token id ascending. An
+address's balances sort by numeric balance descending then token address
+ascending, and leave out zero balances (a `token_address` lookup returns that
+one current balance, zero included); OP deposits by L1 block descending then L2
+hash descending.
 
 Transaction category/status/time/block filters and address direction are
 applied together. Log and transfer filters also combine with AND on every
@@ -230,8 +233,16 @@ to historical pruning and never get a synthetic pruned ending.
 
 **Hash lookups stay `NotFound`.** `GetBlock` by hash and `GetTransaction` cannot
 tell a pruned entity from one that never existed; while anything is pruned,
-the message ends with `(history at or below block W is pruned)`. Historical
-`by_tx_hash` lists cannot claim a complete empty history below the floor.
+the message ends with `(history at or below block W is pruned)`.
+
+**`by_tx_hash` lists** (`ListLogs`, `ListTokenTransfers`,
+`ListInternalTransactions`) decide by the transaction, in the same snapshot as
+their rows, paged or unpaged. A retained transaction (its block at or above the
+floor) gets its whole list: an empty list with `total_count` 0 when it has no
+such rows, and a last page without a continuation. A pruned transaction returns
+`HISTORY_PRUNED`. So does a hash the index does not hold while anything is
+pruned, because it cannot be told from a pruned transaction. With nothing
+pruned, an unknown hash returns an empty list.
 
 **With `PRUNED_LOOKUP=true`** explicit pruned targets may be served from the
 node: `GetBlock`, `GetTransaction`, and `ListTransactions` by block preserve the
@@ -281,7 +292,7 @@ block's hash to the selected dataset.
 - `GetTransactionHistory` `HOUR` buckets when the retention window is shorter than 168 h.
 - `Search` block and transaction suggestions.
 - `by_tx_hash` lists (`ListLogs`, `ListTokenTransfers`, `ListInternalTransactions`): their `total_count` is the row
-  count. While anything is pruned, a list with no retained rows returns `HISTORY_PRUNED` instead of an empty list.
+  count of a retained transaction; a pruned or (while anything is pruned) unknown one returns `HISTORY_PRUNED`.
 - `GetGasPrices` samples the latest 10,000 transactions; a window holding fewer samples fewer.
 - The rows of every list: they end at the watermark.
 

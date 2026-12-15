@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math/big"
 	"reflect"
+	"sort"
+	"strconv"
 	"testing"
 
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -53,8 +55,14 @@ func seedCompleteLists(t *testing.T, h *testHarness) {
 		if _, err := h.pool.Exec(ctx, `INSERT INTO internal_transactions(tx_hash,block_number,trace_address,from_address,to_address,value,call_type) VALUES($1,5,$2,$3,$4,0,'call')`, txHash(5), fmt.Sprintf("0/%03d", i), completeAcct, counterparty); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := h.pool.Exec(ctx, `INSERT INTO token_balances_current(address,token_address,block_number,balance) VALUES($1,$2,5,100)`, completeAcct, fmt.Sprintf("0x%040x", 0x30000+i)); err != nil {
+		if _, err := h.pool.Exec(ctx, `INSERT INTO token_balances_current(address,token_address,block_number,balance) VALUES($1,$2,5,$3::numeric)`, completeAcct, completeBalanceToken(i), completeBalance(i)); err != nil {
 			t.Fatal(err)
+		}
+		// Spent-out holdings stay in the table at zero; the list leaves them out.
+		if i < 10 {
+			if _, err := h.pool.Exec(ctx, `INSERT INTO token_balances_current(address,token_address,block_number,balance) VALUES($1,$2,5,0)`, completeAcct, fmt.Sprintf("0x%040x", 0x40000+i)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		// seedChain already stored tx_index 0 of block 5.
 		if i > 0 {
@@ -63,6 +71,39 @@ func seedCompleteLists(t *testing.T, h *testHarness) {
 			}
 		}
 	}
+}
+
+func completeBalanceToken(i int) string { return fmt.Sprintf("0x%040x", 0x30000+i) }
+
+// completeBalance is token i's balance: 1 to 50 with ties, so numeric order
+// differs from text order, and one balance above 2^64.
+func completeBalance(i int) string {
+	if i == 0 {
+		return "1000000000000000000000000000000"
+	}
+	return strconv.Itoa((i*37)%50 + 1)
+}
+
+// completeBalanceOrder is the holdings in list order: largest balance first,
+// token address ascending among equal balances.
+func completeBalanceOrder() []string {
+	idx := make([]int, completeListRows)
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.SliceStable(idx, func(a, b int) bool {
+		x, _ := new(big.Int).SetString(completeBalance(idx[a]), 10)
+		y, _ := new(big.Int).SetString(completeBalance(idx[b]), 10)
+		if c := x.Cmp(y); c != 0 {
+			return c > 0
+		}
+		return idx[a] < idx[b]
+	})
+	out := make([]string, len(idx))
+	for i, j := range idx {
+		out[i] = completeBalanceToken(j)
+	}
+	return out
 }
 
 // completeList is one bounded v1 list: fetch sends the given page (nil for
@@ -82,10 +123,7 @@ func completeLists(ctx context.Context, h *testHarness) []completeList {
 		}
 		return out
 	}
-	balanceTokens := make([]string, completeListRows)
-	for i := range balanceTokens {
-		balanceTokens[i] = fmt.Sprintf("0x%040x", 0x30000+i)
-	}
+	balanceTokens := completeBalanceOrder()
 	reversed := func(in []string) []string {
 		out := make([]string, len(in))
 		for i, v := range in {
@@ -334,6 +372,87 @@ func TestV1UnpagedBoundedListBelowFloorIsPruned(t *testing.T) {
 	requirePrunedFloor(t, err, "3")
 	_, err = h.client.ListTransactions(ctx, &indexerv1.ListTransactionsRequest{Filter: &indexerv1.ListTransactionsRequest_ByBlock{ByBlock: &indexerv1.ListTransactionsRequest_BlockFilter{Selector: &indexerv1.ListTransactionsRequest_BlockFilter_Number{Number: 1}}}})
 	requirePrunedFloor(t, err, "3")
+}
+
+// txChildLists fetches a transaction's logs, token transfers and internal
+// calls with the given page, returning each list's rows, total and cursor.
+func txChildLists(ctx context.Context, h *testHarness, hash string, page *indexerv1.PageRequest) map[string]func() (int, int64, string, error) {
+	return map[string]func() (int, int64, string, error){
+		"logs": func() (int, int64, string, error) {
+			r, err := h.client.ListLogs(ctx, &indexerv1.ListLogsRequest{ByTxHash: hash, Page: page})
+			return len(r.GetLogs()), r.GetTotalCount(), r.GetPage().GetNextCursor(), err
+		},
+		"token transfers": func() (int, int64, string, error) {
+			r, err := h.client.ListTokenTransfers(ctx, &indexerv1.ListTokenTransfersRequest{ByTxHash: hash, Page: page})
+			return len(r.GetTransfers()), r.GetTotalCount(), r.GetPage().GetNextCursor(), err
+		},
+		"internal txs": func() (int, int64, string, error) {
+			r, err := h.client.ListInternalTransactions(ctx, &indexerv1.ListInternalTransactionsRequest{ByTxHash: hash, Page: page})
+			return len(r.GetInternalTransactions()), r.GetTotalCount(), r.GetPage().GetNextCursor(), err
+		},
+	}
+}
+
+// While history is pruned, a retained transaction's lists are whole: one with
+// no rows is an empty list, not HISTORY_PRUNED, and a paged walk ends without
+// a terminal continuation. A pruned transaction answers HISTORY_PRUNED, and so
+// does an unknown hash, which the indexer cannot tell from a pruned one.
+// Paged and unpaged requests answer alike.
+func TestV1TxListsWhilePruned(t *testing.T) {
+	h := newTestHarness(t)
+	defer h.cleanup()
+	ctx := context.Background()
+	seedCompleteLists(t, h)
+	unknown := fmt.Sprintf("0x%064x", 0xdead)
+	// Before pruning, an unknown hash is just an empty list.
+	for name, fetch := range txChildLists(ctx, h, unknown, nil) {
+		if n, total, next, err := fetch(); err != nil || n != 0 || total != 0 || next != "" {
+			t.Fatalf("%s of an unknown tx, nothing pruned: %d rows, total %d, next %q, %v", name, n, total, next, err)
+		}
+	}
+	h.prune(2)
+	for _, page := range []*indexerv1.PageRequest{nil, {PageSize: 25}} {
+		// Transaction 4 is retained (block 4, floor 3) and has no children.
+		for name, fetch := range txChildLists(ctx, h, txHash(4), page) {
+			if n, total, next, err := fetch(); err != nil || n != 0 || total != 0 || next != "" {
+				t.Fatalf("%s of retained tx 4 (page %v): %d rows, total %d, next %q, %v", name, page, n, total, next, err)
+			}
+		}
+		for name, fetch := range txChildLists(ctx, h, txHash(1), page) {
+			_, _, _, err := fetch()
+			t.Logf("%s of pruned tx 1 (page %v)", name, page)
+			requirePrunedFloor(t, err, "3")
+		}
+		for name, fetch := range txChildLists(ctx, h, unknown, page) {
+			_, _, _, err := fetch()
+			t.Logf("%s of an unknown tx (page %v)", name, page)
+			requirePrunedFloor(t, err, "3")
+		}
+	}
+	// Transaction 5 is retained with 130 children: its last page ends the list.
+	for name, fetch := range txChildLists(ctx, h, txHash(5), &indexerv1.PageRequest{PageSize: 100}) {
+		n, total, next, err := fetch()
+		if err != nil || n != 100 || total != completeListRows || next == "" {
+			t.Fatalf("%s first page: %d rows, total %d, next %q, %v", name, n, total, next, err)
+		}
+		last := txChildLists(ctx, h, txHash(5), &indexerv1.PageRequest{PageSize: 100, Cursor: next})[name]
+		if n, _, next, err = last(); err != nil || n != completeListRows-100 || next != "" {
+			t.Fatalf("%s last page: %d rows, next %q, %v", name, n, next, err)
+		}
+	}
+}
+
+// A token_address lookup reads that one current balance, zero included.
+func TestV1TokenBalanceLookupKeepsZero(t *testing.T) {
+	h := newTestHarness(t)
+	defer h.cleanup()
+	ctx := context.Background()
+	seedCompleteLists(t, h)
+	zero := fmt.Sprintf("0x%040x", 0x40000)
+	r, err := h.client.ListTokenBalances(ctx, &indexerv1.ListTokenBalancesRequest{Address: completeAcct, TokenAddress: zero})
+	if err != nil || len(r.Balances) != 1 || r.Balances[0].TokenAddress != zero || r.Balances[0].GetBalance().GetValue() != "0" {
+		t.Fatalf("zero-balance lookup: %v %v", r, err)
+	}
 }
 
 // With history pruned, a retained transaction's or block's complete list is

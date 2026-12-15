@@ -70,6 +70,10 @@ type v1Query[T any] struct {
 	skipTotal              bool
 	totalArgs              []any
 	scan                   func(pgx.Rows) ([]T, error)
+	// txHash, when set, scopes the list to one transaction's rows, which all
+	// share its block. While the transaction is retained, its list is whole
+	// even when empty; only a pruned or unknown one may have lost rows.
+	txHash string
 	// fetch, when set, reads one page after key instead of the generic
 	// SELECT ... WHERE ... ORDER BY ... LIMIT, for a source whose plain form
 	// cannot use an index. lower is the effective lower block (history floor
@@ -245,6 +249,7 @@ func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (ou
 		return out, ErrV1Cursor
 	}
 	var floor uint64
+	var retainedTx bool
 	if q.history != "" {
 		if floorOK {
 			floor = setupFloor
@@ -271,8 +276,16 @@ func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (ou
 		if floor > 0 && ((q.upper > 0 && q.upper <= floor) || (in.Position.Block > 0 && in.Position.Block < floor) || in.Position.Terminal) {
 			return out, &V1HistoryPruned{Floor: floor}
 		}
+		if q.txHash != "" && floor > 0 {
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM transactions WHERE hash=$1 AND block_number>=$2)`, q.txHash, floor).Scan(&retainedTx); err != nil {
+				return out, err
+			}
+		}
 		q.add(q.history+">=$%d", floor)
 	}
+	// prunable: rows of this list may lie below the floor, so an empty or
+	// final page cannot claim the list ended.
+	prunable := q.history != "" && floor > q.lower && !retainedTx
 	if in.Position.Terminal {
 		return out, ErrV1Cursor
 	}
@@ -325,7 +338,7 @@ func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (ou
 			return out, e
 		}
 		if len(items) < step {
-			if q.history != "" && floor > q.lower {
+			if prunable {
 				return out, &V1HistoryPruned{Floor: floor}
 			}
 			out.Page = in.Page
@@ -360,8 +373,7 @@ func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (ou
 	if more {
 		out.Rows = out.Rows[:in.Limit]
 	}
-	prunedEnd := q.history != "" && floor > q.lower
-	if len(out.Rows) == 0 && prunedEnd {
+	if len(out.Rows) == 0 && prunable {
 		return out, &V1HistoryPruned{Floor: floor}
 	}
 	if in.Complete > 0 {
@@ -370,7 +382,7 @@ func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (ou
 		out.Total = int64(len(out.Rows))
 		return out, nil
 	}
-	if len(out.Rows) > 0 && (more || prunedEnd) {
+	if len(out.Rows) > 0 && (more || prunable) {
 		last := out.Rows[len(out.Rows)-1]
 		next := &V1PagePosition{Key: q.key(last), Source: source, Page: in.Page, Terminal: !more}
 		if q.block != nil {
