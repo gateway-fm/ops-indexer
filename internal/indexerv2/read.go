@@ -27,6 +27,19 @@ const (
 	maxPredicates = 16384
 )
 
+// MaxRows and MaxSendBytes are the row and response-size limits of a read
+// that returns a whole list at once. The v1 API's unpaged per-transaction and
+// per-block lists use the same limits, so both versions refuse the same sizes.
+const (
+	MaxRows      = maxRows
+	MaxSendBytes = maxSend
+)
+
+// ChildListTooLarge is the refusal of a whole-list read over MaxRows or
+// MaxSendBytes: ResourceExhausted with reason CHILD_LIST_TOO_LARGE, never a
+// partial or truncated list.
+func ChildListTooLarge() error { return failure(codes.ResourceExhausted, "CHILD_LIST_TOO_LARGE") }
+
 func failure(code codes.Code, reason string, metadata ...map[string]string) error {
 	e := &errdetails.ErrorInfo{Domain: "indexer.ops", Reason: reason}
 	if len(metadata) > 0 {

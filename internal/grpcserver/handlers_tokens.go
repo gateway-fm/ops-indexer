@@ -70,11 +70,14 @@ func (s *Server) ListTokenTransfers(ctx context.Context, req *indexerv1.ListToke
 	if err != nil {
 		return nil, err
 	}
+	if f.TxHash != "" {
+		s.v1Complete(&in, req.Page)
+	}
 	result, err := s.db.V1Transfers(ctx, f, in)
 	if err != nil {
 		return nil, v1PagingError(err, "ListTokenTransfers")
 	}
-	return &indexerv1.ListTokenTransfersResponse{Transfers: mapTokenTransfers(result.Rows), Page: &indexerv1.PageResponse{NextCursor: v1Next(binding, result.Next)}, TotalCount: result.Total}, nil
+	return v1Respond(in, &indexerv1.ListTokenTransfersResponse{Transfers: mapTokenTransfers(result.Rows), Page: &indexerv1.PageResponse{NextCursor: v1Next(binding, result.Next)}, TotalCount: result.Total})
 }
 func (s *Server) ListAllTokenTransfers(ctx context.Context, req *indexerv1.ListAllTokenTransfersRequest) (*indexerv1.ListAllTokenTransfersResponse, error) {
 	tokenType, err := v1TokenType(req.TokenType)
@@ -162,11 +165,12 @@ func (s *Server) ListTokenBalances(ctx context.Context, req *indexerv1.ListToken
 	if err != nil {
 		return nil, err
 	}
+	s.v1Complete(&in, req.Page)
 	result, err := s.db.V1Balances(ctx, address, token, in)
 	if err != nil {
 		return nil, v1PagingError(err, "ListTokenBalances")
 	}
-	return &indexerv1.ListTokenBalancesResponse{Balances: mapBalances(result.Rows), Page: &indexerv1.PageResponse{NextCursor: v1Next(binding, result.Next)}}, nil
+	return v1Respond(in, &indexerv1.ListTokenBalancesResponse{Balances: mapBalances(result.Rows), Page: &indexerv1.PageResponse{NextCursor: v1Next(binding, result.Next)}})
 }
 
 func (s *Server) BatchGetTokenBalances(

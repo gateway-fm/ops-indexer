@@ -21,9 +21,12 @@ func (s *Server) ListLogs(ctx context.Context, req *indexerv1.ListLogsRequest) (
 	if err != nil {
 		return nil, err
 	}
+	if f.TxHash != "" {
+		s.v1Complete(&in, req.Page)
+	}
 	result, err := s.db.V1Logs(ctx, f, in)
 	if err != nil {
 		return nil, v1PagingError(err, "ListLogs")
 	}
-	return &indexerv1.ListLogsResponse{Logs: mapLogs(result.Rows), Page: &indexerv1.PageResponse{NextCursor: v1Next(binding, result.Next)}, TotalCount: result.Total}, nil
+	return v1Respond(in, &indexerv1.ListLogsResponse{Logs: mapLogs(result.Rows), Page: &indexerv1.PageResponse{NextCursor: v1Next(binding, result.Next)}, TotalCount: result.Total})
 }

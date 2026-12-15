@@ -33,9 +33,12 @@ func (s *Server) ListInternalTransactions(ctx context.Context, req *indexerv1.Li
 	if err != nil {
 		return nil, err
 	}
+	if f.TxHash != "" || f.Block != nil || f.Hash != "" {
+		s.v1Complete(&in, req.Page)
+	}
 	result, err := s.db.V1Internals(ctx, f, in)
 	if err != nil {
 		return nil, v1PagingError(err, "ListInternalTransactions")
 	}
-	return &indexerv1.ListInternalTransactionsResponse{InternalTransactions: mapInternalTxs(result.Rows), Page: &indexerv1.PageResponse{NextCursor: v1Next(binding, result.Next)}, TotalCount: result.Total}, nil
+	return v1Respond(in, &indexerv1.ListInternalTransactionsResponse{InternalTransactions: mapInternalTxs(result.Rows), Page: &indexerv1.PageResponse{NextCursor: v1Next(binding, result.Next)}, TotalCount: result.Total})
 }

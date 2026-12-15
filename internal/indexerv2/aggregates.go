@@ -242,7 +242,7 @@ func (s *Service) BatchGetTransactions(ctx context.Context, r *pb.BatchGetTransa
 		rows, _, e := v.scan(query{family: family, where: "r.tx_hash=ANY(@1@::text[]) AND r.block_number=ANY(@2@::bigint[])", args: []any{hs, blocks}, retain: true, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}, true)
 		if e != nil {
 			if statusResource(e) {
-				return nil, failure(codes.ResourceExhausted, "CHILD_LIST_TOO_LARGE")
+				return nil, ChildListTooLarge()
 			}
 			return nil, e
 		}
@@ -280,12 +280,12 @@ func (s *Service) BatchGetTransactions(ctx context.Context, r *pb.BatchGetTransa
 		b := byHash[string(h)]
 		total += 1 + len(b.Logs) + len(b.Transfers) + len(b.InternalTransactions)
 		if total > maxRows {
-			return nil, failure(codes.ResourceExhausted, "CHILD_LIST_TOO_LARGE")
+			return nil, ChildListTooLarge()
 		}
 		out.Transactions = append(out.Transactions, b)
 	}
 	if proto.Size(out) > maxSend {
-		return nil, failure(codes.ResourceExhausted, "CHILD_LIST_TOO_LARGE")
+		return nil, ChildListTooLarge()
 	}
 	if e = v.commit(); e != nil {
 		return nil, e
