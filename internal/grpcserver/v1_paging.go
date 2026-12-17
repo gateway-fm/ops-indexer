@@ -13,11 +13,55 @@ import (
 
 	indexerv1 "github.com/gateway-fm/chain-indexer/gen/go/chain_indexer/v1"
 	"github.com/gateway-fm/chain-indexer/internal/db"
+	"github.com/gateway-fm/chain-indexer/internal/indexerv2"
 	"github.com/jackc/pgx/v5/pgconn"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
+
+// v1Unpaged reports whether a cursor-list request sent no page: no page at
+// all, or page_size 0 and no cursor.
+func v1Unpaged(page *indexerv1.PageRequest) bool {
+	return page.GetPageSize() == 0 && page.GetCursor() == ""
+}
+
+// completeListCaps are the row and response-size caps of a complete list:
+// the v2 whole-list read limits, the size never above the configured send
+// cap. Tests lower them through completeRows and completeBytes.
+func (s *Server) completeListCaps() (rows, bytes int) {
+	rows, bytes = indexerv2.MaxRows, indexerv2.MaxSendBytes
+	if s.cfg.MaxSendMsgBytes > 0 && s.cfg.MaxSendMsgBytes < bytes {
+		bytes = s.cfg.MaxSendMsgBytes
+	}
+	if s.completeRows > 0 {
+		rows = s.completeRows
+	}
+	if s.completeBytes > 0 {
+		bytes = s.completeBytes
+	}
+	return rows, bytes
+}
+
+// v1Complete turns an unpaged request for a bounded list (one transaction's
+// or one block's rows, or one address's balances) into a complete read, as
+// v1 returned these lists before keyset paging. A paged request is unchanged.
+func (s *Server) v1Complete(in *db.V1PageInput, page *indexerv1.PageRequest) {
+	if v1Unpaged(page) {
+		in.Complete, in.CompleteBytes = s.completeListCaps()
+	}
+}
+
+// v1Respond returns resp, unless it is a complete list larger than the size
+// cap: then the v2 CHILD_LIST_TOO_LARGE refusal and no rows.
+func v1Respond[M proto.Message](in db.V1PageInput, resp M) (M, error) {
+	if in.Complete > 0 && proto.Size(resp) > in.CompleteBytes {
+		var none M
+		return none, indexerv2.ChildListTooLarge()
+	}
+	return resp, nil
+}
 
 type v1BoundCursor struct {
 	Version  int               `json:"v"`
@@ -100,6 +144,9 @@ func v1PagingError(err error, where string) error {
 	}
 	if errors.Is(err, db.ErrV1PageBudget) {
 		return status.Error(codes.ResourceExhausted, err.Error())
+	}
+	if errors.Is(err, db.ErrV1ListTooLarge) {
+		return indexerv2.ChildListTooLarge()
 	}
 	if errors.Is(err, db.ErrV1BlockNotFound) {
 		return notFound("block", "")

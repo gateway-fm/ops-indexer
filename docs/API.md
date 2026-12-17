@@ -36,7 +36,7 @@ Use for:
 
 ```proto
 message PageRequest {
-  int32 page_size = 1;  // 0 = server default
+  int32 page_size = 1;  // 0 = server default; see complete lists below
   string cursor = 2;    // empty = first page
 }
 message PageResponse {
@@ -48,6 +48,36 @@ message PageResponse {
 - Every continuation binds the complete unique sort key, canonical filters/order, and selected dataset identity. Changing a filter or replaying a cursor after a dataset wipe returns `InvalidArgument`; restart without a cursor. Old unbound cursors also require a restart. Clients must not parse or mutate cursors.
 - `page_size` is clamped at server-configured caps (typical cap: 100).
 - Clients traversing backwards from `next_cursor` must re-issue the original request with the new cursor — there is no reverse mode.
+
+### Complete lists for unpaged requests
+
+A request that sends no page (`page` unset, or `page_size` 0 with an empty
+`cursor`) to one of these bounded lists gets the whole list in one response:
+
+- `ListLogs`, `ListTokenTransfers` and `ListInternalTransactions` filtered by `by_tx_hash`.
+- `ListInternalTransactions` filtered by `by_block` (number or hash).
+- `ListTransactions` filtered by `by_block` (number or hash), including a pruned block served from the node.
+- `ListTokenBalances`.
+
+The response holds every matching row, read in one snapshot and in the list's
+order (see [Sort order and filters](#sort-order-and-filters)). `next_cursor` is
+empty, and `total_count`, where the response has one, is the number of rows.
+Other filters on the request still apply.
+
+The list is complete or the call fails. Over 20,000 rows, or over a 16 MiB
+response (or the configured send limit, if that is lower), it fails with
+`ResourceExhausted`, `ErrorInfo` reason `CHILD_LIST_TOO_LARGE` in domain
+`indexer.ops`, the same refusal as v2's `BatchGetTransactions`. It never
+returns a truncated list. A complete read can also exceed the statement work
+limit, which returns `ResourceExhausted` without that reason. On either, page
+instead: a `page_size` above 0 or a `cursor` pages these lists exactly as
+above. A client that reads complete lists must accept responses up to 16 MiB;
+gRPC clients commonly default to a 4 MiB receive limit.
+
+Every other filter keeps the default page size when unpaged. Pruning answers
+as it does for a first page: a block number below the floor returns
+`HISTORY_PRUNED` (a block hash below it, `NotFound`); for `by_tx_hash` lists,
+see [History retention](#history-retention).
 
 ### Numbered-page compatibility
 
@@ -103,8 +133,11 @@ log index. Internal calls by transaction keep ascending trace address; their
 address feed keeps descending block/id, with hash/trace tie-breakers. Tokens sort
 by holder count descending then address ascending; addresses by transaction
 count descending then address ascending; holders by numeric balance descending
-then address ascending; NFT inventory by numeric token id ascending. Balances
-sort by token address; OP deposits by L1 block descending then L2 hash descending.
+then address ascending; NFT inventory by numeric token id ascending. An
+address's balances sort by numeric balance descending then token address
+ascending, and leave out zero balances (a `token_address` lookup returns that
+one current balance, zero included); OP deposits by L1 block descending then L2
+hash descending.
 
 Transaction category/status/time/block filters and address direction are
 applied together. Log and transfer filters also combine with AND on every
@@ -200,8 +233,16 @@ to historical pruning and never get a synthetic pruned ending.
 
 **Hash lookups stay `NotFound`.** `GetBlock` by hash and `GetTransaction` cannot
 tell a pruned entity from one that never existed; while anything is pruned,
-the message ends with `(history at or below block W is pruned)`. Historical
-`by_tx_hash` lists cannot claim a complete empty history below the floor.
+the message ends with `(history at or below block W is pruned)`.
+
+**`by_tx_hash` lists** (`ListLogs`, `ListTokenTransfers`,
+`ListInternalTransactions`) decide by the transaction, in the same snapshot as
+their rows, paged or unpaged. A retained transaction (its block at or above the
+floor) gets its whole list: an empty list with `total_count` 0 when it has no
+such rows, and a last page without a continuation. A pruned transaction returns
+`HISTORY_PRUNED`. So does a hash the index does not hold while anything is
+pruned, because it cannot be told from a pruned transaction. With nothing
+pruned, an unknown hash returns an empty list.
 
 **With `PRUNED_LOOKUP=true`** explicit pruned targets may be served from the
 node: `GetBlock`, `GetTransaction`, and `ListTransactions` by block preserve the
@@ -251,7 +292,7 @@ block's hash to the selected dataset.
 - `GetTransactionHistory` `HOUR` buckets when the retention window is shorter than 168 h.
 - `Search` block and transaction suggestions.
 - `by_tx_hash` lists (`ListLogs`, `ListTokenTransfers`, `ListInternalTransactions`): their `total_count` is the row
-  count, 0 for a pruned transaction.
+  count of a retained transaction; a pruned or (while anything is pruned) unknown one returns `HISTORY_PRUNED`.
 - `GetGasPrices` samples the latest 10,000 transactions; a window holding fewer samples fewer.
 - The rows of every list: they end at the watermark.
 
@@ -291,7 +332,7 @@ Standard gRPC status codes:
 | `OutOfRange` | `HISTORY_PRUNED`: explicit target or continuation reached removed history, with the first retained block in `ErrorInfo` (see [History retention](#history-retention)). |
 | `Unavailable` | Feature gated off for this indexer's chain (e.g., OP-Stack RPCs on a non-OP chain), or indexer is still syncing through startup. |
 | `FailedPrecondition` | Indexer is not yet ready to serve (e.g., migration not applied, DB unreachable). |
-| `ResourceExhausted` | Server-side cap hit (rare; typically a symptom of a client not using pagination). |
+| `ResourceExhausted` | Server-side cap hit (rare; typically a symptom of a client not using pagination). An unpaged complete list over its row or size cap returns reason `CHILD_LIST_TOO_LARGE` (see [Complete lists for unpaged requests](#complete-lists-for-unpaged-requests)); page it instead. |
 | `Internal` | Bug. Consumer should surface opaque error to users. |
 
 The indexer never puts PII or DB internals into error messages. Messages are short and enum-like (e.g., `"cursor malformed"`, `"page_size exceeds cap"`).

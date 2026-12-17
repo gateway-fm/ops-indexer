@@ -87,8 +87,13 @@ func (d *DB) V1Inventory(ctx context.Context, token, id string, p V1PageInput) (
 	}
 	return v1Read(ctx, d, q, p)
 }
+
+// V1Balances lists an address's token holdings as v1 always did: largest
+// balance first (token address breaks ties), zero balances left out. With a
+// token it reads that one current balance, zero included. The order names
+// c.balance, the numeric column: a bare balance would sort the ::text output.
 func (d *DB) V1Balances(ctx context.Context, address, token string, p V1PageInput) (V1PageResult[types.Balance], error) {
-	q := v1Query[types.Balance]{columns: `address,token_address,block_number,balance::text`, from: "token_balances_current", order: []v1Order{v1Asc("token_address", "text")}, key: func(t types.Balance) []string { return []string{t.TokenAddress} }, scan: func(rows pgx.Rows) ([]types.Balance, error) {
+	q := v1Query[types.Balance]{columns: `c.address,c.token_address,c.block_number,c.balance::text`, from: "token_balances_current c", order: []v1Order{v1Desc("c.balance", "numeric"), v1Asc("c.token_address", "text")}, key: func(t types.Balance) []string { return []string{string(t.Balance), t.TokenAddress} }, scan: func(rows pgx.Rows) ([]types.Balance, error) {
 		var out []types.Balance
 		for rows.Next() {
 			var t types.Balance
@@ -100,9 +105,11 @@ func (d *DB) V1Balances(ctx context.Context, address, token string, p V1PageInpu
 		return out, rows.Err()
 	}}
 	q.skipTotal = true
-	q.add("address=$%d", address)
+	q.add("c.address=$%d", address)
 	if token != "" {
-		q.add("token_address=$%d", token)
+		q.add("c.token_address=$%d", token)
+	} else {
+		q.conditions = append(q.conditions, "c.balance>0")
 	}
 	return v1Read(ctx, d, q, p)
 }

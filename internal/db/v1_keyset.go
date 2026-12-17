@@ -14,6 +14,9 @@ import (
 )
 
 var ErrV1PageBudget = errors.New("page size or offset out of range")
+
+// ErrV1ListTooLarge refuses a complete read over its row or size cap.
+var ErrV1ListTooLarge = errors.New("list exceeds the complete-read cap")
 var ErrV1BlockNotFound = errors.New("block hash not found")
 var ErrV1Cursor = errors.New("cursor does not belong to this source or has an invalid key")
 
@@ -35,6 +38,16 @@ type V1PageInput struct {
 	Position    V1PagePosition
 	Limit, Page int
 	Skip        int
+	// Complete > 0 reads the whole filtered list instead of a page: at most
+	// Complete rows from the first row, in one snapshot, with Total set to the
+	// row count and no continuation. More rows than Complete is
+	// ErrV1ListTooLarge, never a truncated list. Limit, Page and Skip are
+	// ignored; a continuation Position is refused.
+	Complete int
+	// CompleteBytes > 0 also refuses, before the rows are loaded, a complete
+	// list whose rows' text form exceeds twice this many bytes. It bounds
+	// memory only; the caller checks the exact response size.
+	CompleteBytes int
 }
 type V1PageResult[T any] struct {
 	Rows  []T
@@ -57,6 +70,10 @@ type v1Query[T any] struct {
 	skipTotal              bool
 	totalArgs              []any
 	scan                   func(pgx.Rows) ([]T, error)
+	// txHash, when set, scopes the list to one transaction's rows, which all
+	// share its block. While the transaction is retained, its list is whole
+	// even when empty; only a pruned or unknown one may have lost rows.
+	txHash string
 	// fetch, when set, reads one page after key instead of the generic
 	// SELECT ... WHERE ... ORDER BY ... LIMIT, for a source whose plain form
 	// cannot use an index. lower is the effective lower block (history floor
@@ -191,7 +208,13 @@ func sameDirection(order []v1Order) bool {
 const v1SkipStep = 1000
 
 func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (out V1PageResult[T], err error) {
-	if in.Limit < 1 || in.Limit > 1000 {
+	if in.Complete > 0 {
+		// A complete read starts at the first row and never continues.
+		if in.Position.Source != "" || len(in.Position.Key) > 0 || in.Position.Terminal {
+			return out, ErrV1Cursor
+		}
+		in.Limit, in.Page, in.Skip = in.Complete, 1, 0
+	} else if in.Limit < 1 || in.Limit > 1000 {
 		return out, ErrV1PageBudget
 	}
 	if in.Page < 1 {
@@ -226,6 +249,7 @@ func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (ou
 		return out, ErrV1Cursor
 	}
 	var floor uint64
+	var retainedTx bool
 	if q.history != "" {
 		if floorOK {
 			floor = setupFloor
@@ -252,8 +276,16 @@ func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (ou
 		if floor > 0 && ((q.upper > 0 && q.upper <= floor) || (in.Position.Block > 0 && in.Position.Block < floor) || in.Position.Terminal) {
 			return out, &V1HistoryPruned{Floor: floor}
 		}
+		if q.txHash != "" && floor > 0 {
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM transactions WHERE hash=$1 AND block_number>=$2)`, q.txHash, floor).Scan(&retainedTx); err != nil {
+				return out, err
+			}
+		}
 		q.add(q.history+">=$%d", floor)
 	}
+	// prunable: rows of this list may lie below the floor, so an empty or
+	// final page cannot claim the list ended.
+	prunable := q.history != "" && floor > q.lower && !retainedTx
 	if in.Position.Terminal {
 		return out, ErrV1Cursor
 	}
@@ -264,9 +296,23 @@ func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (ou
 		countSQL = q.total
 		countArgs = q.totalArgs
 	}
-	if !q.skipTotal {
+	// A complete read counts the rows it returns instead.
+	if !q.skipTotal && in.Complete == 0 {
 		if err = tx.QueryRow(ctx, countSQL, countArgs...).Scan(&out.Total); err != nil {
 			return out, err
+		}
+	}
+	if in.Complete > 0 && q.fetch == nil {
+		// Refuse an oversized list before loading its rows: count them and
+		// size their text form, which tracks the encoded response size. The
+		// caller still checks the exact response size; this bounds memory.
+		var n, size int64
+		guard := "SELECT count(*),COALESCE(sum(octet_length(r::text)),0) FROM (SELECT " + q.columns + " FROM " + q.from + " WHERE " + where + fmt.Sprintf(" LIMIT $%d) r", len(q.args)+1)
+		if err = tx.QueryRow(ctx, guard, append(append([]any(nil), q.args...), in.Complete+1)...).Scan(&n, &size); err != nil {
+			return out, err
+		}
+		if n > int64(in.Complete) || in.CompleteBytes > 0 && size > 2*int64(in.CompleteBytes) {
+			return V1PageResult[T]{}, ErrV1ListTooLarge
 		}
 	}
 	key := in.Position.Key
@@ -292,7 +338,7 @@ func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (ou
 			return out, e
 		}
 		if len(items) < step {
-			if q.history != "" && floor > q.lower {
+			if prunable {
 				return out, &V1HistoryPruned{Floor: floor}
 			}
 			out.Page = in.Page
@@ -321,14 +367,22 @@ func v1Read[T any](ctx context.Context, d *DB, q v1Query[T], in V1PageInput) (ou
 	}
 	out.Page = in.Page
 	more := len(out.Rows) > in.Limit
+	if more && in.Complete > 0 {
+		return V1PageResult[T]{}, ErrV1ListTooLarge
+	}
 	if more {
 		out.Rows = out.Rows[:in.Limit]
 	}
-	prunedEnd := q.history != "" && floor > q.lower
-	if len(out.Rows) == 0 && prunedEnd {
+	if len(out.Rows) == 0 && prunable {
 		return out, &V1HistoryPruned{Floor: floor}
 	}
-	if len(out.Rows) > 0 && (more || prunedEnd) {
+	if in.Complete > 0 {
+		// Every row is here. The complete lists are one block's or one
+		// transaction's rows, or current state, so none straddles the floor.
+		out.Total = int64(len(out.Rows))
+		return out, nil
+	}
+	if len(out.Rows) > 0 && (more || prunable) {
 		last := out.Rows[len(out.Rows)-1]
 		next := &V1PagePosition{Key: q.key(last), Source: source, Page: in.Page, Terminal: !more}
 		if q.block != nil {

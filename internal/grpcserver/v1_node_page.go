@@ -7,6 +7,7 @@ import (
 
 	indexerv1 "github.com/gateway-fm/chain-indexer/gen/go/chain_indexer/v1"
 	"github.com/gateway-fm/chain-indexer/internal/db"
+	"github.com/gateway-fm/chain-indexer/internal/indexerv2"
 	"github.com/gateway-fm/chain-indexer/internal/nodelookup"
 	"github.com/gateway-fm/chain-indexer/internal/types"
 )
@@ -64,11 +65,20 @@ func (s *Server) v1NodeTransactions(ctx context.Context, b *nodelookup.Block, f 
 		return rows[i].Hash < rows[j].Hash
 	})
 	var next *db.V1PagePosition
-	if len(rows) > in.Limit {
+	if in.Complete > 0 {
+		// An unpaged request gets the whole block, as from the database.
+		if len(rows) > in.Complete {
+			return nil, indexerv2.ChildListTooLarge()
+		}
+	} else if len(rows) > in.Limit {
 		rows = rows[:in.Limit]
 		last := rows[len(rows)-1]
 		next = &db.V1PagePosition{Key: []string{strconv.Itoa(last.TxIndex), last.Hash}, Source: source, Block: last.BlockNumber, Page: max(1, in.Position.Page+1)}
 	}
+	resp, err := v1Respond(in, &indexerv1.ListTransactionsResponse{Transactions: mapTransactions(rows), Page: &indexerv1.PageResponse{NextCursor: v1Next(binding, next)}})
+	if err != nil {
+		return nil, err
+	}
 	servedFromNode(ctx)
-	return &indexerv1.ListTransactionsResponse{Transactions: mapTransactions(rows), Page: &indexerv1.PageResponse{NextCursor: v1Next(binding, next)}}, nil
+	return resp, nil
 }

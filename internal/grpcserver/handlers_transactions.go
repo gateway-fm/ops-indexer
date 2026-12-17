@@ -152,6 +152,9 @@ func (s *Server) ListTransactions(ctx context.Context, req *indexerv1.ListTransa
 	if err != nil {
 		return nil, err
 	}
+	if f.Block != nil || f.Hash != "" {
+		s.v1Complete(&in, req.Page)
+	}
 	if archive != nil {
 		return s.v1NodeTransactions(ctx, archive, f, in, binding)
 	}
@@ -159,7 +162,7 @@ func (s *Server) ListTransactions(ctx context.Context, req *indexerv1.ListTransa
 	if err != nil {
 		return nil, v1PagingError(err, "ListTransactions")
 	}
-	return &indexerv1.ListTransactionsResponse{Transactions: mapTransactions(result.Rows), Page: &indexerv1.PageResponse{NextCursor: v1Next(binding, result.Next)}}, nil
+	return v1Respond(in, &indexerv1.ListTransactionsResponse{Transactions: mapTransactions(result.Rows), Page: &indexerv1.PageResponse{NextCursor: v1Next(binding, result.Next)}})
 }
 func (s *Server) ListTransactionsPaginated(ctx context.Context, req *indexerv1.ListTransactionsPaginatedRequest) (*indexerv1.ListTransactionsPaginatedResponse, error) {
 	f := db.V1TransactionFilter{GlobalTotal: true}

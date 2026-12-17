@@ -85,6 +85,10 @@ type Server struct {
 	cfg       Config
 	db        *db.DB
 	watermark watermark
+
+	// completeRows and completeBytes lower the complete-list caps in tests;
+	// 0 keeps the shared v2 read limits (see completeListCaps).
+	completeRows, completeBytes int
 }
 
 // New constructs a Server. The db must already be connected and migrated.
