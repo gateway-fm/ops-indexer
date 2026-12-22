@@ -184,17 +184,21 @@ func txSourceWhere(f *pb.TransactionFilter) (string, []any) {
 	return w.where()
 }
 
-// addressSets reports whether any of the sets holds more than one address:
-// no index returns such a set's rows in block order, so a page reads block
-// windows (query.window).
+// addressSets reports whether any of the sets holds windowedSetSize addresses
+// or more. No index returns a set's rows in block order, so a page sorts the
+// rows it reads; a large set reads block windows (query.window) so it sorts
+// only recent rows. A small set has few rows, and windows would only add
+// statements.
 func addressSets(sets ...*pb.AddressSet) bool {
 	for _, s := range sets {
-		if len(s.GetAddresses()) > 1 {
+		if len(s.GetAddresses()) >= windowedSetSize {
 			return true
 		}
 	}
 	return false
 }
+
+const windowedSetSize = 32
 
 // scanAddresses is col=ANY(set), or col=value for a single address: with an
 // equality the (col, block_number) index reads in block order, so a page stops
