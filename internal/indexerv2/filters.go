@@ -667,9 +667,11 @@ var (
 // window is planned for its own bounds, so its plan holds only its
 // partitions: a cached plan, chosen without the bounds, reads every
 // partition's block index instead of the hash key. A transaction hash is in
-// at most one retained block of a consistent dataset; one stored in more
-// (hash keys are per partition) resolves to its newest block in the range,
-// whether the set is probed in one statement or in windows.
+// at most one retained block of a consistent dataset. One stored in more
+// (hash keys are per partition) resolves to its newest block in the range on
+// both paths, and in windows also to an older block in the same window; the
+// read then returns that copy too, as it does any copy in a block another
+// hash resolves to.
 func (v *snapshot) hashBlocks(hashes []string, r *pb.BlockRange, block *uint64) ([]int64, error) {
 	lo, hi := max(v.runFloor, v.history), v.anchor.BlockNumber
 	if r != nil && r.FromBlock != nil {

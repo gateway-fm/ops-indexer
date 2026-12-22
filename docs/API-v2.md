@@ -104,8 +104,8 @@ one fixed contract fact, never a query language. Blocks and timestamp ranges
 are inclusive. Timestamps refer to block timestamps, not row creation times.
 
 Set fields are messages: absent means no restriction; present and empty means
-match nothing, and a read with such a set answers without scanning rows: no
-rows and the end of the range, a zero count, or zero history buckets.
+match nothing, and a read with such a set answers at once: no rows and the
+end of the range, a zero count, or zero history buckets.
 Different filter fields combine with AND. Transaction
 `destinations` is a union of destination intervals and exact creation keys,
 ANDed with the remaining filters. A destination interval is half open at
@@ -114,9 +114,11 @@ creation requires a NULL transaction destination and matches its full
 `(hash, block, index)` key. A single transaction hash
 can be combined with these filters, and `transaction_hashes` restricts a
 transaction list or count to a set of at most 4,096 hashes. A transaction
-hash is stored in one block of a consistent dataset; one stored in more fails
-a single `transaction_hash` with `INCONSISTENT_DATA`, and in a
-`transaction_hashes` set resolves to its newest block in the range. Exact block selectors and a known indexed
+hash is stored in one block of a consistent dataset. Only an inconsistent one
+stores a hash in more: a single `transaction_hash` then fails with
+`INCONSISTENT_DATA`, and a `transaction_hashes` set returns its newest copy
+in the range, and an older copy too when it falls in the same lookup window
+or in a block another hash of the set resolves to. Exact block selectors and a known indexed
 parent hash narrow the block scope by intersection before retention checks;
 the parent lookup uses the same read snapshot. Contradictory selectors match
 nothing. An unknown hash does not establish coverage or turn missing history
