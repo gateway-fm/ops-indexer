@@ -53,10 +53,29 @@ func TestAddressFiltersPushIntoSQL(t *testing.T) {
 	if got := args[0].([]string); len(got) != 2 || got[0] != "0x"+strings.Repeat("ab", 20) {
 		t.Fatal("addresses must use the stored lowercase form", got)
 	}
-	where, args = transferSourceWhere(&pb.TransferFilter{AnyParty: set, From: set, To: set, Tokens: set})
-	want = "(r.from_address=ANY(@1@::text[]) OR r.to_address=ANY(@1@::text[])) AND r.from_address=ANY(@2@::text[]) AND r.to_address=ANY(@3@::text[]) AND r.token_address=ANY(@4@::text[])"
-	if where != want || len(args) != 4 {
-		t.Fatalf("transfer address predicates\n got %s\nwant %s", where, want)
+	where, branches, args := transferSourceQuery(&pb.TransferFilter{AnyParty: set, From: set, To: set, Tokens: set})
+	want = "r.from_address=ANY(@3@::text[]) AND r.to_address=ANY(@4@::text[]) AND r.token_address=ANY(@5@::text[])"
+	if where != want || len(args) != 5 || strings.Join(branches, " | ") != "r.from_address=ANY(@1@::text[]) | r.to_address=ANY(@2@::text[])" {
+		t.Fatalf("transfer address predicates\n got %s %q\nwant %s", where, branches, want)
+	}
+	// A scan reads the first OR group as branches, one index each, and a
+	// single address with = so its index reads in block order (RD-1721).
+	one := &pb.AddressSet{Addresses: [][]byte{a}}
+	where, branches, args = txSourceQuery(&pb.TransactionFilter{AnyParty: one, MatchAny: &pb.TransactionMatchAny{From: set, To: one}})
+	if strings.Join(branches, " | ") != "r.from_address=@1@ | r.to_address=@2@ | r.to_address IS NULL" ||
+		where != "(r.from_address=ANY(@3@::text[]) OR r.to_address=@4@)" || len(args) != 4 || args[0] != "0x"+strings.Repeat("ab", 20) {
+		t.Fatalf("scan transaction predicates: where %s branches %q args %v", where, branches, args)
+	}
+	where, branches, _ = txSourceQuery(&pb.TransactionFilter{MatchAny: &pb.TransactionMatchAny{From: one}})
+	if where != "(r.from_address=@1@)" || branches != nil {
+		t.Fatalf("a single alternative is a condition, not a branch: %s %q", where, branches)
+	}
+	if where, branches, _ = txSourceQuery(&pb.TransactionFilter{MatchAny: &pb.TransactionMatchAny{}}); where != "FALSE" || branches != nil {
+		t.Fatal("empty match_any must match nothing", where, branches)
+	}
+	where, branches, _ = internalSourceQuery(&pb.InternalFilter{AnyParty: one})
+	if where != "" || strings.Join(branches, " | ") != "r.from_address=@1@ | r.to_address=@2@" {
+		t.Fatalf("internal any_party not pushed into SQL: %s %q", where, branches)
 	}
 	// A creation's contract address is a correlated lookup: every creation
 	// passes the SQL prefilter and matchesTx decides it exactly.

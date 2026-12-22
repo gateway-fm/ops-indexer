@@ -47,7 +47,7 @@ func (s *Service) CountTransactions(ctx context.Context, r *pb.CountTransactions
 		return s.countTransactionsSQL(ctx, r)
 	}
 	q := query{family: "transactions", blocks: r.GetFilter().GetBlockRange(), times: r.GetFilter().GetTimeRange(), match: func(m proto.Message) bool { return matchesTx(r.Filter, m.(*pb.Transaction)) }}
-	q.where, q.args = txSourceWhere(r.GetFilter())
+	q.where, q.branches, q.args = txSourceQuery(r.GetFilter())
 	return s.count(ctx, r, r.Read, q, nil)
 }
 func (s *Service) countTransactionsSQL(ctx context.Context, r *pb.CountTransactionsRequest) (*pb.CountResponse, error) {
@@ -107,6 +107,6 @@ func (s *Service) CountTokenTransfers(ctx context.Context, r *pb.CountTokenTrans
 		return nil, e
 	}
 	q := query{family: "transfers", blocks: r.GetFilter().GetBlockRange(), match: func(m proto.Message) bool { return matchesTransfer(r.Filter, m.(*pb.TokenTransfer)) }}
-	q.where, q.args = transferSourceWhere(r.Filter)
+	q.where, q.branches, q.args = transferSourceQuery(r.Filter)
 	return s.count(ctx, r, r.Read, q, nil)
 }

@@ -182,6 +182,69 @@ func txSourceWhere(f *pb.TransactionFilter) (string, []any) {
 	}
 	return w.where()
 }
+
+// scanAddresses is col=ANY(set), or col=value for a single address: with an
+// equality the (col, block_number) index reads in block order, so a page stops
+// after its rows instead of sorting every row of the address's history.
+func (w *sqlArgs) scanAddresses(col string, s *pb.AddressSet) string {
+	if len(s.GetAddresses()) == 1 {
+		return col + "=" + w.add(hexString(s.Addresses[0]))
+	}
+	return col + "=ANY(" + w.add(addressTexts(s)) + "::text[])"
+}
+
+// or adds alternatives ORed together. The first group of a scan becomes its
+// branches (query.branches), each read on its own index; later ones stay in
+// the shared conditions.
+func (w *sqlArgs) or(branches *[]string, alternatives ...string) {
+	if len(alternatives) > 1 && *branches == nil {
+		*branches = alternatives
+		return
+	}
+	w.conditions = append(w.conditions, "("+strings.Join(alternatives, " OR ")+")")
+}
+
+// txSourceQuery is txSourceWhere for a list or a count read by snapshot.scan:
+// the same predicates, with the first OR group (any_party, else match_any)
+// as the scan's branches and a single address compared with =.
+func txSourceQuery(f *pb.TransactionFilter) (string, []string, []any) {
+	w := &sqlArgs{}
+	var branches []string
+	if h := f.GetTransactionHash(); h != nil {
+		w.conditions = append(w.conditions, "r.hash="+w.add(hexString(h)))
+	}
+	if s := f.GetTransactionHashes(); s != nil {
+		w.conditions = append(w.conditions, "r.hash=ANY("+w.add(hashTexts(s))+"::text[])")
+	}
+	if s := f.GetAnyParty(); s != nil {
+		w.or(&branches, w.scanAddresses("r.from_address", s), w.scanAddresses("r.to_address", s), "r.to_address IS NULL")
+	}
+	if s := f.GetFrom(); s != nil {
+		w.conditions = append(w.conditions, w.scanAddresses("r.from_address", s))
+	}
+	if s := f.GetTo(); s != nil {
+		w.conditions = append(w.conditions, w.scanAddresses("r.to_address", s))
+	}
+	if m := f.GetMatchAny(); m != nil {
+		var alternatives []string
+		if set := m.GetFrom(); len(set.GetAddresses()) > 0 {
+			alternatives = append(alternatives, w.scanAddresses("r.from_address", set))
+		}
+		if set := m.GetTo(); len(set.GetAddresses()) > 0 {
+			alternatives = append(alternatives, w.scanAddresses("r.to_address", set))
+		}
+		if set := m.GetTransactionHashes(); len(set.GetHashes()) > 0 {
+			alternatives = append(alternatives, "r.hash=ANY("+w.add(hashTexts(set))+"::text[])")
+		}
+		if len(alternatives) == 0 {
+			w.conditions = append(w.conditions, "FALSE")
+		} else {
+			w.or(&branches, alternatives...)
+		}
+	}
+	where, args := w.where()
+	return where, branches, args
+}
 func matchesTx(f *pb.TransactionFilter, t *pb.Transaction) bool {
 	if f == nil {
 		return true
@@ -379,22 +442,23 @@ func transferTokenKind(kind pb.TokenKind) string {
 
 // List and Count narrow the same source population before seek/scan budgets.
 // The matching guard also checks the typed field on every returned fact.
-// transferSourceWhere pushes exact predicates into SQL; matchesTransfer
-// still decides every returned row.
-func transferSourceWhere(f *pb.TransferFilter) (string, []any) {
+// transferSourceQuery pushes exact predicates into SQL for snapshot.scan;
+// matchesTransfer still decides every returned row. any_party reads as two
+// branches (sender, recipient), and a single address compares with =.
+func transferSourceQuery(f *pb.TransferFilter) (string, []string, []any) {
 	w := &sqlArgs{}
+	var branches []string
 	if s := f.GetAnyParty(); s != nil {
-		p := w.add(addressTexts(s))
-		w.conditions = append(w.conditions, "(r.from_address=ANY("+p+"::text[]) OR r.to_address=ANY("+p+"::text[]))")
+		w.or(&branches, w.scanAddresses("r.from_address", s), w.scanAddresses("r.to_address", s))
 	}
 	if s := f.GetFrom(); s != nil {
-		w.conditions = append(w.conditions, "r.from_address=ANY("+w.add(addressTexts(s))+"::text[])")
+		w.conditions = append(w.conditions, w.scanAddresses("r.from_address", s))
 	}
 	if s := f.GetTo(); s != nil {
-		w.conditions = append(w.conditions, "r.to_address=ANY("+w.add(addressTexts(s))+"::text[])")
+		w.conditions = append(w.conditions, w.scanAddresses("r.to_address", s))
 	}
 	if s := f.GetTokens(); s != nil {
-		w.conditions = append(w.conditions, "r.token_address=ANY("+w.add(addressTexts(s))+"::text[])")
+		w.conditions = append(w.conditions, w.scanAddresses("r.token_address", s))
 	}
 	if f.GetTransactionHash() != nil {
 		w.conditions = append(w.conditions, "r.tx_hash="+w.add(hexString(f.GetTransactionHash())))
@@ -402,7 +466,27 @@ func transferSourceWhere(f *pb.TransferFilter) (string, []any) {
 	if f != nil && f.TokenKind != nil {
 		w.conditions = append(w.conditions, "r.token_type="+w.add(transferTokenKind(*f.TokenKind)))
 	}
-	return w.where()
+	where, args := w.where()
+	return where, branches, args
+}
+
+// internalSourceQuery pushes the internal-call filter into SQL for
+// snapshot.scan; matchesInternal still decides every returned row. Without it a
+// sparse any_party walks the whole feed in Go.
+func internalSourceQuery(f *pb.InternalFilter) (string, []string, []any) {
+	w := &sqlArgs{}
+	var branches []string
+	if s := f.GetAnyParty(); s != nil {
+		w.or(&branches, w.scanAddresses("r.from_address", s), w.scanAddresses("r.to_address", s))
+	}
+	if h := f.GetTransactionHash(); h != nil {
+		w.conditions = append(w.conditions, "r.tx_hash="+w.add(hexString(h)))
+	}
+	if f != nil && f.BlockNumber != nil {
+		w.conditions = append(w.conditions, "r.block_number="+w.add(int64(*f.BlockNumber)))
+	}
+	where, args := w.where()
+	return where, branches, args
 }
 func matchesTransfer(f *pb.TransferFilter, r *pb.TokenTransfer) bool {
 	if f == nil {

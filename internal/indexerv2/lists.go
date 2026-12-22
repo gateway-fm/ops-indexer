@@ -56,7 +56,7 @@ func (s *Service) ListTransactions(ctx context.Context, r *pb.ListTransactionsRe
 	defer v.close()
 	q := query{family: "transactions", page: r.Page, blocks: r.GetFilter().GetBlockRange(), times: r.GetFilter().GetTimeRange(), consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}
 	q.match = func(m proto.Message) bool { return matchesTx(r.Filter, m.(*pb.Transaction)) }
-	q.where, q.args = txSourceWhere(r.GetFilter())
+	q.where, q.branches, q.args = txSourceQuery(r.GetFilter())
 	rows, p, e := v.scan(q, false)
 	if e != nil {
 		return nil, e
@@ -114,7 +114,7 @@ func (s *Service) ListTokenTransfers(ctx context.Context, r *pb.ListTokenTransfe
 	defer v.close()
 	q := query{family: "transfers", page: r.Page, blocks: r.GetFilter().GetBlockRange(), times: nil, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}
 	q.match = func(m proto.Message) bool { return matchesTransfer(r.Filter, m.(*pb.TokenTransfer)) }
-	q.where, q.args = transferSourceWhere(r.Filter)
+	q.where, q.branches, q.args = transferSourceQuery(r.Filter)
 	rows, p, e := v.scan(q, false)
 	if e != nil {
 		return nil, e
@@ -142,10 +142,7 @@ func (s *Service) ListInternalTransactions(ctx context.Context, r *pb.ListIntern
 	defer v.close()
 	q := query{family: "internals", page: r.Page, blocks: r.GetFilter().GetBlockRange(), times: nil, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}
 	q.match = func(m proto.Message) bool { return matchesInternal(r.Filter, m.(*pb.InternalTransaction)) }
-	if h := r.GetFilter().GetTransactionHash(); h != nil {
-		q.where = "r.tx_hash=@1@"
-		q.args = []any{hexString(h)}
-	}
+	q.where, q.branches, q.args = internalSourceQuery(r.GetFilter())
 	rows, p, e := v.scan(q, false)
 	if e != nil {
 		return nil, e

@@ -20,8 +20,13 @@ type query struct {
 	consistency pb.Consistency
 	match       func(proto.Message) bool
 	where       string
-	args        []any
-	retain      bool
+	// branches are alternatives ORed together after where, each with the same
+	// @n@ placeholders. The scan reads each one on its own index, ordered and
+	// limited, and merges them: an OR read as one bitmap would collect every
+	// matching row of the whole history before sorting out a page.
+	branches []string
+	args     []any
+	retain   bool
 	// countBudget makes a retained count fail like an unretained one: over
 	// the row budget or past the statement timeout it is COUNT_BUDGET_EXCEEDED.
 	countBudget bool
@@ -154,11 +159,18 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 	if q.family == "holders" {
 		where = append(where, "r.balance>0")
 	}
-	if q.where != "" {
+	branches := append([]string(nil), q.branches...)
+	if q.where != "" || len(branches) > 0 {
 		for i, v := range q.args {
-			q.where = strings.ReplaceAll(q.where, fmt.Sprintf("@%d@", i+1), add(v))
+			placeholder, p := fmt.Sprintf("@%d@", i+1), add(v)
+			q.where = strings.ReplaceAll(q.where, placeholder, p)
+			for j := range branches {
+				branches[j] = strings.ReplaceAll(branches[j], placeholder, p)
+			}
 		}
-		where = append(where, q.where)
+		if q.where != "" {
+			where = append(where, q.where)
+		}
 	}
 	kv, e := position(q.page.GetStartAfter())
 	if e != nil {
@@ -182,16 +194,37 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 				a = append(a, v)
 				ps[i] = fmt.Sprintf("$%d", len(a))
 			}
-			op := "<"
+			op, bound := "<", "<="
 			if asc {
-				op = ">"
+				op, bound = ">", ">="
 			}
 			w = append(w, "("+strings.Join(d.order, ",")+")"+op+"("+strings.Join(ps, ",")+")")
+			// The row comparison implies this bound on the leading block
+			// column. Stated on its own, it prunes partitions past the key and
+			// reaches the joined blocks, which the row comparison does not.
+			if historical && (d.order[0] == "r.block_number" || d.order[0] == "r.number") {
+				w = append(w, d.order[0]+bound+ps[0])
+			}
 		}
 		if len(w) == 0 {
 			w = []string{"TRUE"}
 		}
-		return "SELECT " + d.columns + " FROM " + d.table + " WHERE " + strings.Join(w, " AND ") + " ORDER BY " + strings.Join(ordering, ",") + fmt.Sprintf(" LIMIT %d", limit), a
+		order := " ORDER BY " + strings.Join(ordering, ",") + fmt.Sprintf(" LIMIT %d", limit)
+		if d.join == "" && len(branches) == 0 {
+			return "SELECT " + d.columns + " FROM " + d.table + " WHERE " + strings.Join(w, " AND ") + order, a
+		}
+		// The page is chosen from the fact table alone and only its rows are
+		// joined to their blocks; each branch is an ordered, limited read of
+		// its own index, and the union keeps a row two branches both match once.
+		source := "SELECT r.* FROM " + d.table + " WHERE " + strings.Join(w, " AND ") + order
+		if len(branches) > 0 {
+			parts := make([]string, len(branches))
+			for i, b := range branches {
+				parts[i] = "(SELECT r.* FROM " + d.table + " WHERE " + strings.Join(append(append([]string(nil), w...), b), " AND ") + order + ")"
+			}
+			source = strings.Join(parts, " UNION ")
+		}
+		return "SELECT " + d.columns + " FROM (" + source + ") r " + d.join + order, a
 	}
 	size := q.page.GetPageSize()
 	if size == 0 {

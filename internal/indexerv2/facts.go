@@ -17,9 +17,14 @@ import (
 
 type definition struct {
 	table, columns string
-	order          []string
-	fresh          func() proto.Message
+	// join adds the block of each row (its timestamp). The scan joins it after
+	// the page is chosen, so the join never walks blocks the page does not use.
+	join  string
+	order []string
+	fresh func() proto.Message
 }
+
+const joinBlock = `JOIN blocks b ON b.number=r.block_number`
 
 func define(f string) definition {
 	switch f {
@@ -46,7 +51,7 @@ r.created_at AS "created_at",
 (COALESCE((octet_length(r.hash)>4194306),false) OR COALESCE((octet_length(r.parent_hash)>4194306),false) OR COALESCE((octet_length(r.difficulty)>2097152),false) OR COALESCE((octet_length(r.total_difficulty)>2097152),false) OR COALESCE((octet_length(r.nonce)>4194306),false) OR COALESCE((octet_length(r.miner)>4194306),false) OR COALESCE((octet_length(r.extra_data)>4194306),false) OR COALESCE((octet_length(r.state_root)>4194306),false) OR COALESCE((octet_length(r.transactions_root)>4194306),false) OR COALESCE((octet_length(r.receipts_root)>4194306),false)) AS _oversized
 `, fresh: func() proto.Message { return &pb.Block{} }}
 	case "transactions":
-		return definition{table: `transactions r JOIN blocks b ON b.number=r.block_number`, order: []string{`r.block_number`, `r.tx_index`, `r.hash COLLATE "C"`}, columns: `
+		return definition{table: `transactions r`, join: joinBlock, order: []string{`r.block_number`, `r.tx_index`, `r.hash COLLATE "C"`}, columns: `
 r.block_number AS "_block",
 r.tx_index AS "_index",
 CASE WHEN octet_length(r.hash)>4194306 THEN NULL ELSE r.hash END AS "_hash",
@@ -72,7 +77,7 @@ ARRAY_REMOVE(ARRAY[CASE WHEN (r.categories&1)<>0 THEN 'coin_transfer' END,CASE W
 (COALESCE((octet_length(r.hash)>4194306),false) OR COALESCE((octet_length(r.from_address)>4194306),false) OR COALESCE((octet_length(r.to_address)>4194306),false) OR COALESCE((octet_length(r.input_data)>4194306),false) OR COALESCE((octet_length(r.error)>2097152),false) OR COALESCE((octet_length(r.revert_reason)>2097152),false)) AS _oversized
 `, fresh: func() proto.Message { return &pb.Transaction{} }}
 	case "logs":
-		return definition{table: `logs r JOIN blocks b ON b.number=r.block_number`, order: []string{`r.block_number`, `r.log_index`}, columns: `
+		return definition{table: `logs r`, join: joinBlock, order: []string{`r.block_number`, `r.log_index`}, columns: `
 r.block_number AS "_block",
 r.log_index AS "_index",
 r.id AS "id",
@@ -88,7 +93,7 @@ r.removed AS "removed",
 (COALESCE((octet_length(r.address)>4194306),false) OR COALESCE((octet_length(r.topic0)>4194306),false) OR COALESCE((octet_length(r.topic1)>4194306),false) OR COALESCE((octet_length(r.topic2)>4194306),false) OR COALESCE((octet_length(r.topic3)>4194306),false) OR COALESCE((octet_length(r.data)>4194306),false)) AS _oversized
 `, fresh: func() proto.Message { return &pb.Log{} }}
 	case "transfers":
-		return definition{table: `token_transfers r JOIN blocks b ON b.number=r.block_number`, order: []string{`r.block_number`, `r.log_index`}, columns: `
+		return definition{table: `token_transfers r`, join: joinBlock, order: []string{`r.block_number`, `r.log_index`}, columns: `
 r.block_number AS "_block",
 r.log_index AS "_index",
 r.id AS "id",
@@ -105,7 +110,7 @@ r.is_internal AS "is_internal",
 (COALESCE((octet_length(r.token_address)>4194306),false) OR COALESCE((octet_length(r.from_address)>4194306),false) OR COALESCE((octet_length(r.to_address)>4194306),false) OR COALESCE((octet_length(r.transfer_type)>2097152),false) OR COALESCE((octet_length(r.token_type)>2097152),false)) AS _oversized
 `, fresh: func() proto.Message { return &pb.TokenTransfer{} }}
 	case "internals":
-		return definition{table: `internal_transactions r JOIN blocks b ON b.number=r.block_number`, order: []string{`r.block_number`, `r.tx_hash COLLATE "C"`, `r.trace_address COLLATE "C"`}, columns: `
+		return definition{table: `internal_transactions r`, join: joinBlock, order: []string{`r.block_number`, `r.tx_hash COLLATE "C"`, `r.trace_address COLLATE "C"`}, columns: `
 r.block_number AS "_block",
 r.tx_hash AS "_hash",
 CASE WHEN octet_length(r.trace_address)>2097152 THEN NULL ELSE r.trace_address END AS "_trace",
