@@ -2,6 +2,8 @@ package indexerv2
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -107,16 +109,34 @@ func TestLogTransactionHashSetNarrowsByBlock(t *testing.T) {
 	defer conn.Release()
 	_, err = conn.Exec(context.Background(), `SET enable_seqscan=off`)
 	require.NoError(t, err)
-	plan, err := conn.Query(context.Background(), "EXPLAIN (COSTS OFF) "+logSQL, logArgs...)
-	require.NoError(t, err)
-	var lines []string
-	for plan.Next() {
-		var line string
-		require.NoError(t, plan.Scan(&line))
-		lines = append(lines, line)
+	var raw string
+	require.NoError(t, conn.QueryRow(context.Background(), "EXPLAIN (FORMAT JSON) "+logSQL, logArgs...).Scan(&raw))
+	// The blocks are the index scan's condition, not a filter applied to the
+	// rows a range scan returns.
+	var conds []string
+	var walk func(any)
+	walk = func(n any) {
+		switch x := n.(type) {
+		case map[string]any:
+			if c, ok := x["Index Cond"].(string); ok && strings.Contains(fmt.Sprint(x["Relation Name"], x["Index Name"]), "logs") {
+				conds = append(conds, c)
+			}
+			for _, v := range x {
+				walk(v)
+			}
+		case []any:
+			for _, v := range x {
+				walk(v)
+			}
+		}
 	}
-	plan.Close()
-	require.Contains(t, strings.Join(lines, "\n"), "block_number = ANY", "plan: %s", strings.Join(lines, "\n"))
+	var plan any
+	require.NoError(t, json.Unmarshal([]byte(raw), &plan))
+	walk(plan)
+	require.NotEmpty(t, conds, "no index scan of logs: %s", raw)
+	for _, c := range conds {
+		require.Contains(t, c, "block_number = ANY", "plan: %s", raw)
+	}
 }
 
 // A history row scan that hits the statement timeout is a count failure,
@@ -147,6 +167,32 @@ func TestHistoryReadsAtMostItsRowBudget(t *testing.T) {
 		_, err = v.countHistory(f, 1, 50, 1_700_000_001, 1_700_000_050, 3600, 0, 49)
 		require.Equal(t, codes.ResourceExhausted, status.Code(err), "%s: %v", name, err)
 		require.Equal(t, "COUNT_BUDGET_EXCEEDED", reasonOf(err), name)
+	}
+}
+
+// An SQL-decided history filter counts only the transactions it matches, and
+// its row budget counts those, not every transaction of the window.
+func TestHistorySQLFilterCountsOnlyItsMatches(t *testing.T) {
+	pool := migratedPool(t)
+	seedHistory(t, pool, 50, 1_700_000_000)
+	// Blocks 1..25 hold a second transaction, from 0xccc..3.
+	_, err := pool.Exec(context.Background(), `INSERT INTO transactions(hash,block_number,block_timestamp,tx_index,from_address,to_address,value,gas_used,gas_price,status)
+ SELECT '0x'||lpad(to_hex(8192+i),64,'0'),i,1700000000+i,1,'0xccc0000000000000000000000000000000000003','0xbbb0000000000000000000000000000000000002',1,21000,1,1 FROM generate_series(1,25) i`)
+	require.NoError(t, err)
+	aaa := &pb.TransactionFilter{MatchAny: &pb.TransactionMatchAny{From: &pb.AddressSet{Addresses: [][]byte{{0xaa, 0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}}}}}
+	ccc := &pb.TransactionFilter{MatchAny: &pb.TransactionMatchAny{From: &pb.AddressSet{Addresses: [][]byte{{0xcc, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3}}}}}
+	for _, c := range []struct {
+		name string
+		f    *pb.TransactionFilter
+		want uint64
+	}{{"0xaaa..1", aaa, 50}, {"0xccc..3", ccc, 25}} {
+		v := snapshotOn(t, pool, func(tx pgx.Tx) pgx.Tx { return tx }, 50)
+		counts, err := v.countHistory(c.f, 1, 50, 1_700_000_001, 1_700_000_050, 3600, 0, int(c.want))
+		require.NoError(t, err, c.name)
+		require.Equal(t, map[uint64]uint64{1_699_999_200: c.want}, counts, c.name)
+		v = snapshotOn(t, pool, func(tx pgx.Tx) pgx.Tx { return tx }, 50)
+		_, err = v.countHistory(c.f, 1, 50, 1_700_000_001, 1_700_000_050, 3600, 0, int(c.want)-1)
+		require.Equal(t, "COUNT_BUDGET_EXCEEDED", reasonOf(err), c.name)
 	}
 }
 
