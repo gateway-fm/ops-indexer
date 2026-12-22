@@ -41,6 +41,10 @@ func (s *Service) GetChainView(ctx context.Context, r *pb.GetChainViewRequest) (
 	if syncing != nil {
 		out.IsSyncing = *syncing
 	}
+	if v.history > 0 {
+		t := v.prunedTime
+		out.PrunedThroughTimestamp = &t
+	}
 	if e = v.commit(); e != nil {
 		return nil, e
 	}
@@ -140,7 +144,7 @@ func (s *Service) GetTransaction(ctx context.Context, r *pb.GetTransactionReques
 		return nil, e
 	}
 	defer v.close()
-	rows, p, e := v.scan(query{family: "transactions", where: "r.hash=@1@", args: []any{hexString(r.Hash)}, retain: true, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}, true)
+	rows, p, e := v.scan(query{family: "transactions", where: "r.hash=@1@", args: []any{hexString(r.Hash)}, anyBlock: true, retain: true, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}, true)
 	if e != nil {
 		return nil, e
 	}

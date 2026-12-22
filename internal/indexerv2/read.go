@@ -122,6 +122,30 @@ func validateMessage(m proto.Message) error {
 	return nil
 }
 
+// beginSQL is begin's single read: dataset identity, indexed range, the anchor
+// block ($1, read_at's number, else the head) and the block-coverage state of
+// blockCoverageState. It also turns JIT compilation off for the rest of the
+// snapshot: every V2 statement is bounded (maxRows, a 3 s timeout), and
+// PostgreSQL starts JIT from a plan's cost estimate, which a custom plan over
+// a wide range passes easily, then compiles for longer than the read runs.
+const beginSQL = `WITH RECURSIVE relations(oid, detaching, attached) AS (
+    SELECT 'blocks'::regclass::oid, false, '-'::text
+    UNION ALL
+    SELECT i.inhrelid, i.inhdetachpending, i.xmin::text FROM pg_inherits i JOIN relations r ON r.oid = i.inhparent
+ ), layout AS (
+    SELECT string_agg(oid::text || ':' || coalesce(pg_relation_filenode(oid)::text, '-') || ':' || attached, ',' ORDER BY oid) AS ids,
+           NOT bool_or(detaching) AS stable FROM relations
+ ), indexed AS (SELECT min(number) AS low, max(number) AS high FROM blocks)
+ SELECT m.dataset_epoch::text, CASE WHEN octet_length(m.chain_id)<=78 THEN m.chain_id END, m.genesis_hash,
+        x.low, x.high, p.pruned_through, p.pruned_through_ts,
+        a.number IS NOT NULL, a.hash, a.timestamp,
+        c.revision::text, c.highest, CASE WHEN c.id IS NOT NULL THEN l.ids END, CASE WHEN c.id IS NOT NULL THEN l.stable END,
+        set_config('jit', 'off', true)
+ FROM indexer_dataset_metadata m CROSS JOIN prune_state p CROSS JOIN indexed x CROSS JOIN layout l
+ LEFT JOIN indexer_block_coverage c ON c.id=1
+ LEFT JOIN LATERAL (SELECT number, CASE WHEN octet_length(hash)=66 THEN hash END AS hash, timestamp FROM blocks WHERE number=COALESCE($1::bigint, x.high)) a ON true
+ WHERE m.id=1 AND p.id=1`
+
 type snapshot struct {
 	ctx                                                     context.Context
 	tx                                                      pgx.Tx
@@ -134,6 +158,10 @@ type snapshot struct {
 	rows, charged, scanned                                  int
 	effectiveRange                                          *pb.BlockRange
 	emptyScope                                              bool
+	// noMatch: the request's transaction hash names no transaction at or
+	// below the anchor, so no row can match and none is read.
+	noMatch  bool
+	coverage blockCoverageRead
 }
 
 func (s *snapshot) close() { s.cleanup(); s.cancel() }
@@ -191,9 +219,27 @@ func (s *Service) begin(ctx context.Context, request proto.Message, read *pb.Rea
 	var chainID *string
 	var low, high *int64
 	var pruned, prunedTime int64
-	e = tx.QueryRow(bounded, `SELECT m.dataset_epoch::text,CASE WHEN octet_length(m.chain_id)<=78 THEN m.chain_id END,m.genesis_hash,(SELECT min(number) FROM blocks),(SELECT max(number) FROM blocks),p.pruned_through,p.pruned_through_ts FROM indexer_dataset_metadata m CROSS JOIN prune_state p WHERE m.id=1 AND p.id=1`).Scan(&r.epoch, &chainID, &r.genesis, &low, &high, &pruned, &prunedTime)
+	var readAt *int64
+	if read.GetReadAt() != nil {
+		n := int64(read.ReadAt.BlockNumber)
+		readAt = &n
+	}
+	// One statement reads the dataset identity, the indexed range, the anchor
+	// block (read_at's, else the head) and the block-coverage state, which
+	// proveBlockCoverage checks below: one round trip instead of three.
+	var anchorFound bool
+	var anchorHash, revision, layout *string
+	var anchorTime, highest *int64
+	var stable *bool
+	var jit string
+	e = tx.QueryRow(bounded, beginSQL, readAt).Scan(&r.epoch, &chainID, &r.genesis, &low, &high, &pruned, &prunedTime,
+		&anchorFound, &anchorHash, &anchorTime, &revision, &highest, &layout, &stable, &jit)
 	if e != nil {
 		return fail(e)
+	}
+	r.coverage = blockCoverageRead{read: true, highest: highest, key: blockCoverageKey{epoch: r.epoch}}
+	if revision != nil && layout != nil && stable != nil {
+		r.coverage.key.revision, r.coverage.key.layout, r.coverage.stable = *revision, *layout, *stable
 	}
 	if read.GetExpectDatasetEpoch() != "" && read.ExpectDatasetEpoch != r.epoch {
 		return fail(failure(codes.Aborted, "DATASET_EPOCH_CHANGED"))
@@ -221,21 +267,17 @@ func (s *Service) begin(ctx context.Context, request proto.Message, read *pb.Rea
 	if number > r.head {
 		return fail(failure(codes.Unavailable, "INDEXER_BEHIND"))
 	}
-	var hash *string
-	var timestamp int64
-	if e = tx.QueryRow(bounded, `SELECT CASE WHEN octet_length(hash)=66 THEN hash END,timestamp FROM blocks WHERE number=$1`, int64(number)).Scan(&hash, &timestamp); e != nil {
-		if errors.Is(e, pgx.ErrNoRows) {
-			return fail(failure(codes.Aborted, "CHAIN_REORGED"))
-		}
-		return fail(e)
+	if !anchorFound {
+		return fail(failure(codes.Aborted, "CHAIN_REORGED"))
 	}
-	if hash == nil {
+	if anchorHash == nil || anchorTime == nil {
 		return fail(dataError())
 	}
-	b, e := decodeHex(*hash, 32)
+	b, e := decodeHex(*anchorHash, 32)
 	if e != nil {
 		return fail(e)
 	}
+	timestamp := *anchorTime
 	if timestamp < 0 {
 		return fail(dataError())
 	}
@@ -410,8 +452,10 @@ func optionalExactBlock(filter any) *uint64 {
 
 // Intersect literal and proven-parent selectors before applying retention.
 // Unknown hashes leave the original scope unchanged: they never imply an
-// invented complete empty history. The lookup and all subsequent proof/query
-// work share this snapshot and the original call deadline.
+// invented complete empty history. Every row of the read must carry the hash,
+// though, so an unknown one marks the read noMatch: its rows are not read.
+// The lookup and all subsequent proof/query work share this snapshot and the
+// original call deadline.
 func (s *snapshot) refineRequestScope(base *pb.BlockRange, exact *uint64, hash []byte) error {
 	var parent *uint64
 	if hash != nil {
@@ -442,6 +486,7 @@ func (s *snapshot) refineRequestScope(base *pb.BlockRange, exact *uint64, hash [
 		if found > 1 {
 			return dataError()
 		}
+		s.noMatch = found == 0
 	}
 	if exact == nil && parent == nil {
 		return nil

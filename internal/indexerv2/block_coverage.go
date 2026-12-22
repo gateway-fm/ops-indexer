@@ -18,7 +18,18 @@ type blockCoverage struct {
 	from, to uint64
 }
 
+// blockCoverageRead is the coverage state begin read with the snapshot.
+type blockCoverageRead struct {
+	read    bool
+	key     blockCoverageKey
+	highest *int64
+	stable  bool
+}
+
 func blockCoverageState(r *snapshot) (key blockCoverageKey, highest *int64, stable bool, err error) {
+	if r.coverage.read {
+		return r.coverage.key, r.coverage.highest, r.coverage.stable, nil
+	}
 	key.epoch = r.epoch
 	err = r.tx.QueryRow(r.ctx, `
  WITH RECURSIVE relations(oid, detaching, attached) AS (

@@ -150,3 +150,41 @@ message SearchResult {
   SearchKey key = 1;
   oneof fact { Block block = 2; Transaction transaction = 3; Contract contract = 4; Token token = 5; Address address = 6; }
 }
+// Transactions whose block timestamp falls in [start_timestamp, start of the
+// next bucket), clipped to the requested time range and the read anchor.
+message HistoryBucket { uint64 start_timestamp = 1; uint64 transaction_count = 2; }
+// One UTC day of the ingest-maintained daily statistics.
+message DailyStats {
+  string date = 1;
+  uint64 total_blocks = 2;
+  uint64 total_transactions = 3;
+  uint64 total_gas_used = 4;
+  string average_gas_price = 5;
+  uint64 successful_transactions = 6;
+  uint64 failed_transactions = 7;
+  uint64 active_addresses = 8;
+  uint64 new_addresses = 9;
+  double average_block_time = 10;
+  uint64 average_block_size = 11;
+  uint64 new_contracts = 12;
+  uint64 token_transfer_count = 13;
+  uint64 cumulative_transactions = 14;
+  uint64 cumulative_addresses = 15;
+  uint64 cumulative_contracts = 16;
+}
+// An OP Stack L1 -> L2 deposit. key.l2_transaction_hash is the L2 deposit transaction.
+message OPDeposit {
+  DepositKey key = 1;
+  bytes l1_transaction_hash = 2;
+  bytes l1_origin = 3;
+  optional uint64 l1_block_timestamp = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+// The current owner of one ERC-721/ERC-1155 token id.
+message InventoryItem {
+  InventoryKey key = 1;
+  bytes owner = 2;
+  optional string token_uri = 3;
+  uint64 block_number = 4;
+  google.protobuf.Timestamp updated_at = 5;
+}

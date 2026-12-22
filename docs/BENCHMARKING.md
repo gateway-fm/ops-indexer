@@ -372,6 +372,68 @@ mistake: a lookup key that does not match what `seed()` writes, which fails sile
 
 When adding a read benchmark, assert it returns a row before trusting its timing.
 
+### V1 and V2 reads as the history grows
+
+`BenchmarkReadPaths` (`internal/grpcserver`) times the reads consumers make, V1 and V2
+side by side, through the gRPC server over loopback. It reports p50 and p99 per read and
+fails a read that returns no rows. It answers one question: does a page get slower as
+the history grows? A read whose latency tracks the history size is a defect.
+
+It reads a database seeded by `TestReadBenchSeed` (`internal/db`). The seed writes a
+history partitioned like a long-running deployment: 30,000-block partitions created
+before any row, three transactions per block, token transfers with their Transfer logs,
+internal calls, OP deposits, and one address sending 2% of the transactions. Seed each
+scale point into a new database, so the newest block lands about now:
+
+```bash
+createdb readbench
+READ_BENCH_DATABASE_URL='postgres://…/readbench?sslmode=disable' READ_BENCH_TXS=1000000 \
+  go test ./internal/db -run '^TestReadBenchSeed$' -v -timeout 60m
+READ_BENCH_DATABASE_URL='postgres://…/readbench?sslmode=disable' \
+  go test ./internal/grpcserver -run '^$' -bench ReadPaths -benchtime 100x -timeout 60m
+```
+
+`READ_BENCH_ONLY=v2/feed` runs only the reads whose name contains it. Compare scale
+points with the same partition size: what grows is the number of partitions, which is
+what a deployment's history adds. `READ_BENCH_TXS_PER_BLOCK` (default 3) and
+`READ_BENCH_BLOCKS_PER_SECOND=2` (default: one block every two seconds) change the
+chain's shape; a week of HOUR history at two blocks a second reads 1,209,600 blocks.
+The seed writes `address_stats` from the seeded rows, as ingest keeps it: V2 sizes an
+address-filtered page's block window from those counts.
+
+The `v2/past-*` reads are not anchored at the head: a block range that ends below it
+or starts above the lowest block, one block, one transaction, and a `read_at` the chain
+has moved 40,000 blocks past, as every later page of a paged read gets. Each must prune
+the partitions on both sides of its range; one that reads every partition above or below
+it grows with the history like any other defect.
+
+### Two builds answering the same reads
+
+`TestReadDiffRun` and `TestReadDiffCompare` (`internal/grpcserver`) check that a change
+to the V2 read path changes no answer. Each build answers the same generated corpus of
+V2 reads against the same seeded database (block ranges past and recent, both orders,
+past `read_at`, pinned run floors, single and set transaction hashes, missing ones,
+address sets small and large, every filter that matches nothing, history buckets), and
+the answers are compared in full: rows, cursor, end of range, consistency, and error
+code and reason. The runner file is self-contained; copy it into the older tree to build
+the base:
+
+```bash
+READ_DIFF_DATABASE_URL='postgres://…/readbench?sslmode=disable' READ_DIFF_OUT=base.jsonl \
+  go test ./internal/grpcserver -run '^TestReadDiffRun$' -count=1   # in each tree
+READ_DIFF_BASE=base.jsonl READ_DIFF_HEAD=head.jsonl \
+  go test ./internal/grpcserver -run '^TestReadDiffCompare$' -count=1 -v
+```
+
+Run it on the seeded history, and again after deleting its lowest blocks (an index floor
+above 0) and after pruning them (`prune_state` set). A difference is allowed only when
+the request's class names it (`rdAllowed` checks each exactly); every other one fails.
+A base answer stopped at one of its limits (statement timeout, call deadline, count or
+HOUR budget) is compared through a base build with those limits raised: the comparison
+writes the names it needs to `READ_DIFF_NEED`, the raised build answers only the names in
+`READ_DIFF_NAMES`, and `READ_DIFF_BASE_RAISED` passes its answers back, which must then
+equal the head's.
+
 ## Keeping the harness honest
 
 `TestBenchmarkHarnessMeasuresRealWork` exists because a benchmark has no oracle. A test

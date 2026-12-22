@@ -30,6 +30,10 @@ message CreationKey { uint64 block_number = 1; bytes address = 2; }
 message AddressKey { bytes address = 1; }
 message BalanceKey { bytes token_address = 1; bytes address = 2; }
 message HolderKey { string balance = 1; bytes address = 2; }
+// OP Stack deposits page by L1 block, then by the L2 deposit transaction hash.
+message DepositKey { uint64 l1_block_number = 1; bytes l2_transaction_hash = 2; }
+// token_id is a canonical unsigned decimal string, compared numerically.
+message InventoryKey { bytes token_address = 1; string token_id = 2; }
 enum SearchKind { SEARCH_KIND_UNSPECIFIED = 0; SEARCH_KIND_BLOCK = 1; SEARCH_KIND_TRANSACTION = 2; SEARCH_KIND_CONTRACT = 3; SEARCH_KIND_TOKEN = 4; SEARCH_KIND_ADDRESS = 5; }
 message SearchKindSet { repeated SearchKind kinds = 1; }
 // Ordered by kind, block_number, identity. identity is hash or address; blocks
@@ -47,6 +51,8 @@ message Key {
     BalanceKey balance = 8;
     HolderKey holder = 9;
     SearchKey search = 10;
+    DepositKey deposit = 11;
+    InventoryKey inventory = 12;
   }
 }
 message PageRequest {
@@ -104,6 +110,16 @@ message LogFilter {
   BlockRange block_range = 6;
   optional bytes transaction_hash = 7;
   optional uint64 block_number = 8;
+  // Matches only logs of these transactions (at most 4096). Present and empty
+  // matches nothing. ANDed with every other filter.
+  HashSet transaction_hashes = 9;
+  // Matches when topic1, topic2 or topic3 is in the set (at most 4096): an
+  // address as an indexed event argument, left-padded to 32 bytes. Present and
+  // empty matches nothing. ANDed with every other filter, topic1-3 included.
+  // topic1-3 are not indexed: the filter also needs transaction_hashes,
+  // transaction_hash, block_number or a block_range of at most 1000 blocks,
+  // else INVALID_ARGUMENT.
+  HashSet any_indexed_topic = 10;
 }
 message TransferFilter {
   AddressSet any_party = 1;
@@ -121,6 +137,16 @@ message InternalFilter {
   BlockRange block_range = 2;
   optional bytes transaction_hash = 3;
   optional uint64 block_number = 4;
+}
+
+// UTC buckets. HOUR and DAY align to multiples of their width since the Unix
+// epoch; WEEK aligns to Monday 00:00 UTC and needs a from_timestamp of at
+// least 345600 (1970-01-05, the first Monday).
+enum TimeBucket {
+  TIME_BUCKET_UNSPECIFIED = 0;
+  TIME_BUCKET_HOUR = 1;
+  TIME_BUCKET_DAY = 2;
+  TIME_BUCKET_WEEK = 3;
 }
 
 enum TokenKind {

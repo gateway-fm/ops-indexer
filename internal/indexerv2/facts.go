@@ -17,9 +17,14 @@ import (
 
 type definition struct {
 	table, columns string
-	order          []string
-	fresh          func() proto.Message
+	// join adds the block of each row (its timestamp). The scan joins it after
+	// the page is chosen, so the join never walks blocks the page does not use.
+	join  string
+	order []string
+	fresh func() proto.Message
 }
+
+const joinBlock = `JOIN blocks b ON b.number=r.block_number`
 
 func define(f string) definition {
 	switch f {
@@ -46,7 +51,7 @@ r.created_at AS "created_at",
 (COALESCE((octet_length(r.hash)>4194306),false) OR COALESCE((octet_length(r.parent_hash)>4194306),false) OR COALESCE((octet_length(r.difficulty)>2097152),false) OR COALESCE((octet_length(r.total_difficulty)>2097152),false) OR COALESCE((octet_length(r.nonce)>4194306),false) OR COALESCE((octet_length(r.miner)>4194306),false) OR COALESCE((octet_length(r.extra_data)>4194306),false) OR COALESCE((octet_length(r.state_root)>4194306),false) OR COALESCE((octet_length(r.transactions_root)>4194306),false) OR COALESCE((octet_length(r.receipts_root)>4194306),false)) AS _oversized
 `, fresh: func() proto.Message { return &pb.Block{} }}
 	case "transactions":
-		return definition{table: `transactions r JOIN blocks b ON b.number=r.block_number`, order: []string{`r.block_number`, `r.tx_index`, `r.hash COLLATE "C"`}, columns: `
+		return definition{table: `transactions r`, join: joinBlock, order: []string{`r.block_number`, `r.tx_index`, `r.hash COLLATE "C"`}, columns: `
 r.block_number AS "_block",
 r.tx_index AS "_index",
 CASE WHEN octet_length(r.hash)>4194306 THEN NULL ELSE r.hash END AS "_hash",
@@ -72,7 +77,7 @@ ARRAY_REMOVE(ARRAY[CASE WHEN (r.categories&1)<>0 THEN 'coin_transfer' END,CASE W
 (COALESCE((octet_length(r.hash)>4194306),false) OR COALESCE((octet_length(r.from_address)>4194306),false) OR COALESCE((octet_length(r.to_address)>4194306),false) OR COALESCE((octet_length(r.input_data)>4194306),false) OR COALESCE((octet_length(r.error)>2097152),false) OR COALESCE((octet_length(r.revert_reason)>2097152),false)) AS _oversized
 `, fresh: func() proto.Message { return &pb.Transaction{} }}
 	case "logs":
-		return definition{table: `logs r JOIN blocks b ON b.number=r.block_number`, order: []string{`r.block_number`, `r.log_index`}, columns: `
+		return definition{table: `logs r`, join: joinBlock, order: []string{`r.block_number`, `r.log_index`}, columns: `
 r.block_number AS "_block",
 r.log_index AS "_index",
 r.id AS "id",
@@ -88,7 +93,7 @@ r.removed AS "removed",
 (COALESCE((octet_length(r.address)>4194306),false) OR COALESCE((octet_length(r.topic0)>4194306),false) OR COALESCE((octet_length(r.topic1)>4194306),false) OR COALESCE((octet_length(r.topic2)>4194306),false) OR COALESCE((octet_length(r.topic3)>4194306),false) OR COALESCE((octet_length(r.data)>4194306),false)) AS _oversized
 `, fresh: func() proto.Message { return &pb.Log{} }}
 	case "transfers":
-		return definition{table: `token_transfers r JOIN blocks b ON b.number=r.block_number`, order: []string{`r.block_number`, `r.log_index`}, columns: `
+		return definition{table: `token_transfers r`, join: joinBlock, order: []string{`r.block_number`, `r.log_index`}, columns: `
 r.block_number AS "_block",
 r.log_index AS "_index",
 r.id AS "id",
@@ -105,7 +110,7 @@ r.is_internal AS "is_internal",
 (COALESCE((octet_length(r.token_address)>4194306),false) OR COALESCE((octet_length(r.from_address)>4194306),false) OR COALESCE((octet_length(r.to_address)>4194306),false) OR COALESCE((octet_length(r.transfer_type)>2097152),false) OR COALESCE((octet_length(r.token_type)>2097152),false)) AS _oversized
 `, fresh: func() proto.Message { return &pb.TokenTransfer{} }}
 	case "internals":
-		return definition{table: `internal_transactions r JOIN blocks b ON b.number=r.block_number`, order: []string{`r.block_number`, `r.tx_hash COLLATE "C"`, `r.trace_address COLLATE "C"`}, columns: `
+		return definition{table: `internal_transactions r`, join: joinBlock, order: []string{`r.block_number`, `r.tx_hash COLLATE "C"`, `r.trace_address COLLATE "C"`}, columns: `
 r.block_number AS "_block",
 r.tx_hash AS "_hash",
 CASE WHEN octet_length(r.trace_address)>2097152 THEN NULL ELSE r.trace_address END AS "_trace",
@@ -193,6 +198,29 @@ COALESCE(100.0*r.balance/NULLIF((SELECT sum(c.balance) FROM token_balances_curre
 EXISTS(SELECT 1 FROM contracts c WHERE c.address=r.address) AS is_contract,
 (COALESCE((octet_length(r.address)>4194306),false) OR COALESCE((octet_length(r.token_address)>4194306),false)) AS _oversized
 `, fresh: func() proto.Message { return &pb.Holder{} }}
+	case "deposits":
+		// Ordered like idx_v1_deposit_feed (l1_block_number, l2_tx_hash), so a
+		// page is an index seek. Hashes and origins are fixed-width hex.
+		return definition{table: `op_deposits r`, order: []string{`r.l1_block_number`, `r.l2_tx_hash`}, columns: `
+r.l1_block_number AS "_l1_block",
+CASE WHEN octet_length(r.l2_tx_hash)<=66 THEN r.l2_tx_hash END AS "_l2_hash",
+CASE WHEN octet_length(r.l1_tx_hash)<=66 THEN r.l1_tx_hash END AS "l1_transaction_hash",
+CASE WHEN octet_length(r.l1_tx_origin)<=42 THEN r.l1_tx_origin END AS "l1_origin",
+r.l1_block_timestamp AS "l1_block_timestamp",
+r.created_at AS "created_at"
+`, fresh: func() proto.Message { return &pb.OPDeposit{} }}
+	case "inventory":
+		// Ordered like idx_v1_inventory_catalog (LOWER(token_address), token_id);
+		// token_id is NUMERIC, so ids order numerically.
+		return definition{table: `nft_tokens r`, order: []string{`LOWER(r.token_address)`, `r.token_id`}, columns: `
+CASE WHEN octet_length(r.token_address)<=42 THEN LOWER(r.token_address) END AS "_token",
+r.token_id::text AS "_token_id",
+CASE WHEN octet_length(r.owner)<=42 THEN r.owner END AS "owner",
+CASE WHEN octet_length(r.token_uri)>2097152 THEN NULL ELSE r.token_uri END AS "token_uri",
+r.block_number AS "block_number",
+r.updated_at AS "updated_at",
+COALESCE((octet_length(r.token_uri)>2097152),false) AS _oversized
+`, fresh: func() proto.Message { return &pb.InventoryItem{} }}
 	}
 	panic("unknown fixed family")
 }
@@ -278,6 +306,10 @@ func rowFact(rows pgx.Rows, family string) (proto.Message, *pb.Key, error) {
 		km = x.Balance
 	case *pb.Key_Holder:
 		km = x.Holder
+	case *pb.Key_Deposit:
+		km = x.Deposit
+	case *pb.Key_Inventory:
+		km = x.Inventory
 	}
 	r.Set(r.Descriptor().Fields().ByName("key"), protoreflect.ValueOfMessage(km.ProtoReflect()))
 	return m, key, nil
@@ -322,9 +354,9 @@ func setFact(r protoreflect.Message, fd protoreflect.FieldDescriptor, v any) err
 		}
 		want := 0
 		switch fd.Name() {
-		case "from", "to", "contract_address", "address", "miner", "token_address", "creator", "l1_address":
+		case "from", "to", "contract_address", "address", "miner", "token_address", "creator", "l1_address", "l1_origin", "owner":
 			want = 20
-		case "hash", "transaction_hash", "parent_hash", "bytecode_hash", "creation_transaction", "topic0", "topic1", "topic2", "topic3":
+		case "hash", "transaction_hash", "parent_hash", "bytecode_hash", "creation_transaction", "topic0", "topic1", "topic2", "topic3", "l1_transaction_hash":
 			want = 32
 		case "state_root", "transactions_root", "receipts_root":
 			if str != "" {
@@ -485,6 +517,20 @@ func makeKey(f string, v map[string]any) (*pb.Key, error) {
 			return nil, dataError()
 		}
 		return &pb.Key{Value: &pb.Key_Holder{Holder: &pb.HolderKey{Address: a, Balance: n}}}, e
+	case "deposits":
+		l1, e := number("_l1_block")
+		if e != nil {
+			return nil, e
+		}
+		h, e := raw("_l2_hash", 32)
+		return &pb.Key{Value: &pb.Key_Deposit{Deposit: &pb.DepositKey{L1BlockNumber: l1, L2TransactionHash: h}}}, e
+	case "inventory":
+		t, e := raw("_token", 20)
+		n, ok := v["_token_id"].(string)
+		if !ok || !canonicalUint256(n) {
+			return nil, dataError()
+		}
+		return &pb.Key{Value: &pb.Key_Inventory{Inventory: &pb.InventoryKey{TokenAddress: t, TokenId: n}}}, e
 	}
 	return nil, dataError()
 }
