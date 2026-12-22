@@ -428,6 +428,11 @@ READ_DIFF_BASE=base.jsonl READ_DIFF_HEAD=head.jsonl \
 Run it on the seeded history, and again after deleting its lowest blocks (an index floor
 above 0) and after pruning them (`prune_state` set). A difference is allowed only when
 the request's class names it (`rdAllowed` checks each exactly); every other one fails.
+A base answer stopped at one of its limits (statement timeout, call deadline, count or
+HOUR budget) is compared through a base build with those limits raised: the comparison
+writes the names it needs to `READ_DIFF_NEED`, the raised build answers only the names in
+`READ_DIFF_NAMES`, and `READ_DIFF_BASE_RAISED` passes its answers back, which must then
+equal the head's.
 
 ## Keeping the harness honest
 
