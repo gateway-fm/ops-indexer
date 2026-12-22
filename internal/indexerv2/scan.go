@@ -29,10 +29,10 @@ type query struct {
 	// window at a time (windowFor sizes it from the addresses' counts).
 	window uint64
 	// anyBlock marks a lookup by transaction hash, a key unique across the
-	// history: the statement carries no block bounds, so its cached plan
-	// reads every partition's hash key (with bounds as parameters it reads
-	// their block indexes instead), and rows outside the range are dropped
-	// here. Only for the transactions family.
+	// history: its block bounds are written col+0, so its cached plan reads
+	// every partition's hash key (with bounds that prune, it reads their
+	// block indexes instead) and drops the rows outside the range in SQL.
+	// Only for the transactions family.
 	anyBlock bool
 	// pinned, when not nil, is the complete set of blocks the rows can be in
 	// (a transaction-hash filter resolved by hashBlocks): the scan's block
@@ -129,6 +129,11 @@ func keyValues(f string, k *pb.Key) ([]any, error) {
 	}
 	return bad()
 }
+
+// plannedBounds plans a scan whose two block bounds both prune for its own
+// values on every call (see snapshot.scan).
+var plannedBounds = true
+
 func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, error) {
 	if s.effectiveRange != nil {
 		q.blocks = s.effectiveRange
@@ -175,21 +180,37 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 	args := []any{}
 	add := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
 	historical := q.family != "addresses" && q.family != "balances" && q.family != "holders" && q.family != "deposits" && q.family != "inventory"
-	if historical && !q.anyBlock {
+	asc := q.page.GetOrder() == pb.Order_ORDER_ASCENDING
+	// planned marks a statement planned for its own values on every call.
+	planned := false
+	if historical && q.anyBlock {
+		// A hash lookup reads every partition's hash key; its bounds, written
+		// col+0, drop the rows outside the range before they are decoded.
+		where = append(where, "r.block_number+0>="+add(int64(from)), "r.block_number+0<="+add(int64(to)))
+	} else if historical {
 		col := "r.block_number"
 		if q.family == "blocks" {
 			col = "r.number"
 		}
-		// Only the bound the scan reads toward is a plain comparison, which
-		// prunes partitions; the other is col+0, which the planner does not
-		// pair with it into a range. A range of two parameters is estimated
-		// at 0.5% of the table, and the cached plan then sorts every row of a
-		// busy address, or reads block indexes in place of a hash key.
-		if q.page.GetOrder() == pb.Order_ORDER_ASCENDING {
-			where = append(where, col+"+0>="+add(int64(from)), col+"<="+add(int64(to)))
-		} else {
-			where = append(where, col+">="+add(int64(from)), col+"+0<="+add(int64(to)))
+		// Only a bound that compares the partition key directly prunes the
+		// partitions beyond it: past col+0 every partition is read, each of
+		// its rows filtered out one by one. One bound is still written col+0
+		// where no row lies beyond it, at or below the lowest stored block
+		// or at or above the head: two parameter bounds are paired into a
+		// range, which a cached plan estimates at 0.5% of the table, and that
+		// plan then sorts every row of a busy address. Where both bounds cut
+		// rows off, both prune, and the statement is planned for its values.
+		lowFree, highFree := from <= s.lowest, to >= s.head
+		low, high := col+">=", col+"<="
+		switch {
+		case lowFree && (asc || !highFree):
+			low = col + "+0>="
+		case highFree:
+			high = col + "+0<="
+		default:
+			planned = plannedBounds
 		}
+		where = append(where, low+add(int64(from)), high+add(int64(to)))
 	}
 	if q.family == "holders" {
 		where = append(where, "r.balance>0")
@@ -211,7 +232,6 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 	if e != nil {
 		return nil, nil, e
 	}
-	asc := q.page.GetOrder() == pb.Order_ORDER_ASCENDING
 	ordering := make([]string, len(d.order))
 	for i, o := range d.order {
 		ordering[i] = o + " DESC"
@@ -346,11 +366,6 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 			if e != nil {
 				return read, true, e
 			}
-			if q.anyBlock {
-				if t, ok := m.(*pb.Transaction); ok && (t.GetKey().GetBlockNumber() < from || t.GetKey().GetBlockNumber() > to) {
-					continue
-				}
-			}
 			read++
 			scanned++
 			s.scanned++
@@ -377,6 +392,9 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 	}
 	for {
 		sql, a := statement(kv, limit)
+		if planned {
+			a = append([]any{pgx.QueryExecModeCacheDescribe}, a...)
+		}
 		rows, e := s.tx.Query(s.ctx, sql, a...)
 		if e != nil {
 			if count && (!q.retain || q.countBudget) {

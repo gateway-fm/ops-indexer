@@ -1,0 +1,240 @@
+package indexerv2
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	pb "github.com/gateway-fm/chain-indexer/gen/go/chain_indexer/v2"
+	"github.com/gateway-fm/chain-indexer/internal/db"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/require"
+)
+
+// partitionedPool is migratedPool with the history cut into range partitions
+// of size blocks, created through block upto, as a retained history is laid
+// out: every partition has its own hash key and block indexes. Only the
+// genesis block is stored; the legacy partition ends below 3*size.
+func partitionedPool(t *testing.T, size, upto uint64) *pgxpool.Pool {
+	t.Helper()
+	pool := migratedPool(t)
+	ctx := context.Background()
+	_, err := pool.Exec(ctx, `INSERT INTO blocks(number,hash,parent_hash,timestamp,gas_used,gas_limit,transaction_count)
+ VALUES (0,'0x'||lpad(to_hex(4096),64,'0'),'0x'||repeat('00',32),1700000000,0,30000000,0)`)
+	require.NoError(t, err)
+	d, err := db.New(pool.Config().ConnString())
+	require.NoError(t, err)
+	defer d.Close()
+	// RunRetention cuts the legacy partition on its first pass; a window far
+	// past the history prunes nothing.
+	cutCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.RunRetention(cutCtx, db.RetentionConfig{RetainBlocks: 1 << 40, PartitionBlocks: size, Interval: time.Hour, EnsureInterval: time.Hour})
+	}()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		cut, err := d.HistoryCut(ctx)
+		require.NoError(t, err)
+		if cut {
+			break
+		}
+		require.True(t, time.Now().Before(deadline), "the history was not cut")
+		time.Sleep(50 * time.Millisecond)
+	}
+	stop()
+	<-done
+	for {
+		made, err := d.EnsurePartitionsAhead(ctx, upto, size)
+		require.NoError(t, err)
+		if made == 0 {
+			break
+		}
+	}
+	return pool
+}
+
+var partitionBound = regexp.MustCompile(`FROM \((MINVALUE|'?(\d+)'?)\) TO \((MAXVALUE|'?(\d+)'?)\)`)
+
+// scannedPartitions plans sql for args and returns the block range [lo, hi)
+// of every partition of table the plan reads, keyed by relation name.
+func scannedPartitions(t *testing.T, pool *pgxpool.Pool, table, sql string, args []any) map[string][2]int64 {
+	t.Helper()
+	ctx := context.Background()
+	var raw string
+	require.NoError(t, pool.QueryRow(ctx, `EXPLAIN (FORMAT JSON) `+sql, args...).Scan(&raw))
+	names := map[string]bool{}
+	var walk func(any)
+	walk = func(n any) {
+		switch x := n.(type) {
+		case map[string]any:
+			if r, ok := x["Relation Name"].(string); ok {
+				names[r] = true
+			}
+			for _, v := range x {
+				walk(v)
+			}
+		case []any:
+			for _, v := range x {
+				walk(v)
+			}
+		}
+	}
+	var plan any
+	require.NoError(t, json.Unmarshal([]byte(raw), &plan))
+	walk(plan)
+	out := map[string][2]int64{}
+	for name := range names {
+		if !strings.HasPrefix(name, table+"_") {
+			continue
+		}
+		var bound *string
+		require.NoError(t, pool.QueryRow(ctx, `SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE relname=$1`, name).Scan(&bound))
+		if bound == nil {
+			continue // not a partition (blocks joined by number, say)
+		}
+		m := partitionBound.FindStringSubmatch(*bound)
+		require.NotNil(t, m, "partition bound %q", *bound)
+		lo, hi := int64(-1<<62), int64(1<<62)
+		if m[2] != "" {
+			lo, _ = strconv.ParseInt(m[2], 10, 64)
+		}
+		if m[4] != "" {
+			hi, _ = strconv.ParseInt(m[4], 10, 64)
+		}
+		out[name] = [2]int64{lo, hi}
+	}
+	return out
+}
+
+// seedSpread stores blocks 1..n with one transaction each from 0xaaa..1 (to
+// 0xbbb..2), one log of it with topic1 set, one token transfer and one
+// internal call, so every historical family has a row in every partition.
+func seedSpread(t *testing.T, pool *pgxpool.Pool, n int) {
+	t.Helper()
+	seedHistory(t, pool, n, 1_700_000_000)
+	ctx := context.Background()
+	for _, q := range []string{
+		`UPDATE logs SET topic1='0x'||repeat('22',32), timestamp=1700000000+block_number`,
+		`INSERT INTO token_transfers(tx_hash,log_index,token_address,from_address,to_address,value,block_number,timestamp)
+		 SELECT hash,0,'0xccc0000000000000000000000000000000000003',from_address,to_address,1,block_number,block_timestamp FROM transactions`,
+		`INSERT INTO internal_transactions(tx_hash,block_number,trace_address,from_address,to_address,value,timestamp)
+		 SELECT hash,block_number,'0',to_address,from_address,0,block_timestamp FROM transactions`,
+		`ANALYZE`,
+	} {
+		_, err := pool.Exec(ctx, q)
+		require.NoError(t, err, q)
+	}
+}
+
+// A block bound prunes the partitions beyond it only when PostgreSQL compares
+// the partition key directly. A read whose range stops short of the head, or
+// starts above the lowest stored block, must not read the partitions past
+// that bound: they hold rows the read filters out one by one, every one of
+// them, and a past range far below the head times out. Partitions above the
+// head are empty, and a bound at the head may leave them in.
+func TestScanReadsOnlyThePartitionsOfItsRange(t *testing.T) {
+	const size, head = 100, 1000
+	pool := partitionedPool(t, size, head+3*size)
+	seedSpread(t, pool, head)
+	u := func(v uint64) *uint64 { return &v }
+	type read struct {
+		name     string
+		family   string
+		where    string
+		args     []any
+		blocks   *pb.BlockRange
+		anchor   uint64
+		order    pb.Order
+		count    bool
+		from, to int64 // the rows' block range: no partition outside it is read
+	}
+	topic := "0x" + strings.Repeat("22", 32)
+	var reads []read
+	for _, order := range []pb.Order{pb.Order_ORDER_DESCENDING, pb.Order_ORDER_ASCENDING} {
+		for _, family := range []string{"blocks", "transactions", "logs", "transfers", "internals"} {
+			reads = append(reads,
+				read{name: "past range", family: family, blocks: &pb.BlockRange{FromBlock: u(500), ToBlock: u(599)}, anchor: head, order: order, from: 500, to: 599},
+				read{name: "recent range", family: family, blocks: &pb.BlockRange{FromBlock: u(head - 50)}, anchor: head, order: order, from: head - 50, to: head},
+				read{name: "past anchor", family: family, anchor: 700, order: order, from: 0, to: 700},
+				read{name: "to only", family: family, blocks: &pb.BlockRange{ToBlock: u(350)}, anchor: head, order: order, from: 0, to: 350},
+			)
+		}
+		reads = append(reads,
+			read{name: "any_indexed_topic over 1000 blocks", family: "logs", where: "(r.topic1=ANY(@1@::text[]) OR r.topic2=ANY(@1@::text[]) OR r.topic3=ANY(@1@::text[]))", args: []any{[]string{topic}},
+				blocks: &pb.BlockRange{FromBlock: u(300), ToBlock: u(399)}, anchor: head, order: order, from: 300, to: 399},
+			read{name: "one block", family: "transfers", blocks: &pb.BlockRange{FromBlock: u(420), ToBlock: u(420)}, anchor: head, order: order, from: 420, to: 420},
+		)
+	}
+	reads = append(reads,
+		read{name: "count of a past range", family: "transactions", blocks: &pb.BlockRange{FromBlock: u(500), ToBlock: u(599)}, anchor: head, count: true, from: 500, to: 599},
+		read{name: "count of one old block", family: "transfers", blocks: &pb.BlockRange{FromBlock: u(420), ToBlock: u(420)}, anchor: head, count: true, from: 420, to: 420},
+	)
+	for _, r := range reads {
+		rec := &statementTx{}
+		tx, err := pool.BeginTx(context.Background(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+		require.NoError(t, err)
+		rec.Tx = tx
+		v := &snapshot{ctx: context.Background(), tx: rec, cleanup: func() {}, cancel: func() {}, anchor: &pb.ReadAt{BlockNumber: r.anchor}, head: head}
+		q := query{family: r.family, where: r.where, args: r.args, blocks: r.blocks, page: &pb.PageRequest{PageSize: 10, Order: r.order},
+			consistency: pb.Consistency_CONSISTENCY_SNAPSHOT, aggregate: r.count}
+		rows, _, err := v.scan(q, r.count)
+		_ = tx.Rollback(context.Background())
+		require.NoError(t, err, "%s %s %v", r.name, r.family, r.order)
+		require.NotEmpty(t, rows, "%s %s %v matched nothing", r.name, r.family, r.order)
+		require.Len(t, rec.sql, 1)
+		args := rec.args[0]
+		if len(args) > 0 {
+			if _, ok := args[0].(pgx.QueryExecMode); ok {
+				args = args[1:]
+			}
+		}
+		table := map[string]string{"blocks": "blocks", "transactions": "transactions", "logs": "logs", "transfers": "token_transfers", "internals": "internal_transactions"}[r.family]
+		parts := scannedPartitions(t, pool, table, rec.sql[0], args)
+		require.NotEmpty(t, parts)
+		var outside []string
+		for name, b := range parts {
+			// Partitions created ahead of the head hold no row to filter out.
+			if b[0] > head {
+				continue
+			}
+			if b[1] <= r.from || b[0] > r.to {
+				outside = append(outside, name)
+			}
+		}
+		sort.Strings(outside)
+		require.Empty(t, outside, "%s %s %v reads partitions outside [%d, %d]:\n%s", r.name, r.family, r.order, r.from, r.to, rec.sql[0])
+	}
+}
+
+// A hash lookup checks the block range before it decodes a row: a hash above
+// read_at, or below the range, is not found, however large its stored row.
+func TestHashLookupLeavesRowsOutsideTheRangeUndecoded(t *testing.T) {
+	pool := migratedPool(t)
+	seedHistory(t, pool, 20, 1_700_000_000)
+	ctx := context.Background()
+	// Transaction 15 carries an input past the field limit.
+	_, err := pool.Exec(ctx, `UPDATE transactions SET input_data='0x'||repeat('ab', $1) WHERE block_number=15`, maxField+1)
+	require.NoError(t, err)
+	hash := func(i int) string { return fmt.Sprintf("0x%064x", 4096+i) }
+	v := snapshotOn(t, pool, func(tx pgx.Tx) pgx.Tx { return tx }, 10)
+	rows, _, err := v.scan(query{family: "transactions", where: "r.hash=@1@", args: []any{hash(15)}, anyBlock: true, retain: true, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}, true)
+	require.NoError(t, err, "a transaction above read_at is not found")
+	require.Empty(t, rows)
+	v = snapshotOn(t, pool, func(tx pgx.Tx) pgx.Tx { return tx }, 20)
+	rows, _, err = v.scan(query{family: "transactions", where: "r.hash=ANY(@1@::text[])", args: []any{[]string{hash(3), hash(15)}}, anyBlock: true, retain: true,
+		blocks: &pb.BlockRange{ToBlock: ptr(uint64(10))}, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}, true)
+	require.NoError(t, err, "a batch with a hash outside the range answers for the others")
+	require.Len(t, rows, 1)
+	require.Equal(t, uint64(3), rows[0].(*pb.Transaction).GetKey().GetBlockNumber())
+}
+
+func ptr[T any](v T) *T { return &v }

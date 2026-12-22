@@ -558,6 +558,9 @@ func transferSourceQuery(f *pb.TransferFilter) (string, []string, []any) {
 	if f.GetTransactionHash() != nil {
 		w.conditions = append(w.conditions, "r.tx_hash="+w.add(hexString(f.GetTransactionHash())))
 	}
+	if f != nil && f.BlockNumber != nil {
+		w.conditions = append(w.conditions, "r.block_number="+w.add(int64(*f.BlockNumber)))
+	}
 	if f != nil && f.TokenKind != nil {
 		w.conditions = append(w.conditions, "r.token_type="+w.add(transferTokenKind(*f.TokenKind)))
 	}
