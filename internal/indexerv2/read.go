@@ -124,7 +124,10 @@ func validateMessage(m proto.Message) error {
 
 // beginSQL is begin's single read: dataset identity, indexed range, the anchor
 // block ($1, read_at's number, else the head) and the block-coverage state of
-// blockCoverageState.
+// blockCoverageState. It also turns JIT compilation off for the rest of the
+// snapshot: every V2 statement is bounded (maxRows, a 3 s timeout), and
+// PostgreSQL starts JIT from a plan's cost estimate, which a custom plan over
+// a wide range passes easily, then compiles for longer than the read runs.
 const beginSQL = `WITH RECURSIVE relations(oid, detaching, attached) AS (
     SELECT 'blocks'::regclass::oid, false, '-'::text
     UNION ALL
@@ -136,7 +139,8 @@ const beginSQL = `WITH RECURSIVE relations(oid, detaching, attached) AS (
  SELECT m.dataset_epoch::text, CASE WHEN octet_length(m.chain_id)<=78 THEN m.chain_id END, m.genesis_hash,
         x.low, x.high, p.pruned_through, p.pruned_through_ts,
         a.number IS NOT NULL, a.hash, a.timestamp,
-        c.revision::text, c.highest, CASE WHEN c.id IS NOT NULL THEN l.ids END, CASE WHEN c.id IS NOT NULL THEN l.stable END
+        c.revision::text, c.highest, CASE WHEN c.id IS NOT NULL THEN l.ids END, CASE WHEN c.id IS NOT NULL THEN l.stable END,
+        set_config('jit', 'off', true)
  FROM indexer_dataset_metadata m CROSS JOIN prune_state p CROSS JOIN indexed x CROSS JOIN layout l
  LEFT JOIN indexer_block_coverage c ON c.id=1
  LEFT JOIN LATERAL (SELECT number, CASE WHEN octet_length(hash)=66 THEN hash END AS hash, timestamp FROM blocks WHERE number=COALESCE($1::bigint, x.high)) a ON true
@@ -227,8 +231,9 @@ func (s *Service) begin(ctx context.Context, request proto.Message, read *pb.Rea
 	var anchorHash, revision, layout *string
 	var anchorTime, highest *int64
 	var stable *bool
+	var jit string
 	e = tx.QueryRow(bounded, beginSQL, readAt).Scan(&r.epoch, &chainID, &r.genesis, &low, &high, &pruned, &prunedTime,
-		&anchorFound, &anchorHash, &anchorTime, &revision, &highest, &layout, &stable)
+		&anchorFound, &anchorHash, &anchorTime, &revision, &highest, &layout, &stable, &jit)
 	if e != nil {
 		return fail(e)
 	}

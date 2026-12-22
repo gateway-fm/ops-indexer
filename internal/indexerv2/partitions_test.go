@@ -297,3 +297,26 @@ func TestHashBlocksResolveADuplicateToItsNewestBlock(t *testing.T) {
 		require.Equal(t, []int64{120}, got, "the newest copy in the range, direct up to %d", direct)
 	}
 }
+
+// A V2 read runs with JIT compilation off. Its statements are bounded (at
+// most 20,000 rows, 3 s), and PostgreSQL starts JIT from a plan's cost
+// estimate: a count's custom plan over a wide range easily passes
+// jit_above_cost and then spends half a second compiling for a 90 ms read.
+func TestSnapshotReadsWithoutJIT(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	seedHistory(t, pool, 5, 1_700_000_000)
+	_, err := pool.Exec(ctx, `INSERT INTO blocks(number,hash,parent_hash,timestamp,gas_used,gas_limit,transaction_count) VALUES (0,'0x'||repeat('00',32),'0x'||repeat('00',32),1700000000,0,30000000,0);
+ UPDATE indexer_dataset_metadata SET chain_id='31337',genesis_hash=decode(repeat('00',32),'hex') WHERE id=1`)
+	require.NoError(t, err)
+	d, err := db.New(pool.Config().ConnString())
+	require.NoError(t, err)
+	defer d.Close()
+	s := New(d, nil, func() bool { return true })
+	v, err := s.begin(ctx, &pb.ListBlocksRequest{}, nil, nil)
+	require.NoError(t, err)
+	defer v.close()
+	var jit string
+	require.NoError(t, v.tx.QueryRow(v.ctx, `SELECT current_setting('jit')`).Scan(&jit))
+	require.Equal(t, "off", jit)
+}
