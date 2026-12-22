@@ -395,7 +395,11 @@ READ_BENCH_DATABASE_URL='postgres://…/readbench?sslmode=disable' \
 
 `READ_BENCH_ONLY=v2/feed` runs only the reads whose name contains it. Compare scale
 points with the same partition size: what grows is the number of partitions, which is
-what a deployment's history adds.
+what a deployment's history adds. `READ_BENCH_TXS_PER_BLOCK` (default 3) and
+`READ_BENCH_BLOCKS_PER_SECOND=2` (default: one block every two seconds) change the
+chain's shape; a week of HOUR history at two blocks a second reads 1,209,600 blocks.
+The seed writes `address_stats` from the seeded rows, as ingest keeps it: V2 sizes an
+address-filtered page's block window from those counts.
 
 ## Keeping the harness honest
 
