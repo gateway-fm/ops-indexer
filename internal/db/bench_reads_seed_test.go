@@ -89,8 +89,9 @@ func TestReadBenchSeed(t *testing.T) {
 		exec(`INSERT INTO read_bench_seed VALUES (1, 0, $1)`, origin)
 	}
 	if have >= want {
-		t.Logf("already seeded %d blocks", have)
-		return
+		// The history is there (a resumed or interrupted seed): rewrite the
+		// current-state tables for it below.
+		want = have
 	}
 	pool := int64(want * readBenchTxsPerBlock / 10) // one address per ten transactions
 	if pool < 10000 {

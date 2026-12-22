@@ -117,12 +117,13 @@ func BenchmarkReadPaths(b *testing.B) {
 		sortBytes(s.Hashes)
 		return s
 	}
-	// Transactions carrying a token transfer: index i with i % 25 == 3.
+	// n transactions carrying a token transfer (index i with i % 25 == 3),
+	// spread evenly over the whole history.
+	total := int64(head) * rbTxsPerBlock
 	transferTxs := func(n int) *indexerv2.HashSet {
 		s := &indexerv2.HashSet{}
-		base := midTx - midTx%25 + 3
 		for j := int64(0); j < int64(n); j++ {
-			s.Hashes = append(s.Hashes, rbBytes(rbTxHash(base-j*25*97)))
+			s.Hashes = append(s.Hashes, rbBytes(rbTxHash(j*total/int64(n)/25*25+3)))
 		}
 		sortBytes(s.Hashes)
 		return s
@@ -268,11 +269,51 @@ func BenchmarkReadPaths(b *testing.B) {
 			}},
 		)
 	}
-	history := func(f *indexerv2.TransactionFilter) func(context.Context) error {
+	for _, n := range []int{10, 100, 1000, 4096} {
+		hashes := transferTxs(n)
+		cases = append(cases,
+			struct {
+				name string
+				call func(context.Context) error
+			}{fmt.Sprintf("v2/logs-tx-hashes-list-%d", n), func(c context.Context) error {
+				r, e := v2.ListLogs(c, &indexerv2.ListLogsRequest{Filter: &indexerv2.LogFilter{TransactionHashes: hashes}})
+				return nonEmpty(len(r.GetLogs()), e)
+			}},
+			struct {
+				name string
+				call func(context.Context) error
+			}{fmt.Sprintf("v2/logs-tx-hashes-count-%d", n), func(c context.Context) error {
+				r, e := v2.CountLogs(c, &indexerv2.CountLogsRequest{Filter: &indexerv2.LogFilter{BlockRange: &indexerv2.BlockRange{FromBlock: u64(floor)}, TransactionHashes: hashes}})
+				return nonEmpty(int(r.GetCount()), e)
+			}},
+		)
+	}
+	history := func(tr *indexerv2.TimeRange, bucket indexerv2.TimeBucket, f *indexerv2.TransactionFilter) func(context.Context) error {
 		return func(c context.Context) error {
-			r, e := v2.GetTransactionHistory(c, &indexerv2.GetTransactionHistoryRequest{TimeRange: month(), Bucket: indexerv2.TimeBucket_TIME_BUCKET_DAY, Filter: f})
+			r, e := v2.GetTransactionHistory(c, &indexerv2.GetTransactionHistoryRequest{TimeRange: tr, Bucket: bucket, Filter: f})
 			return nonEmpty(len(r.GetBuckets()), e)
 		}
+	}
+	week := func() *indexerv2.TimeRange {
+		to := headTS - headTS%3600 - 1
+		return &indexerv2.TimeRange{FromTimestamp: u64(to + 1 - 7*86400), ToTimestamp: u64(to)}
+	}
+	matchSet := func(n int) *indexerv2.TransactionFilter {
+		return &indexerv2.TransactionFilter{MatchAny: &indexerv2.TransactionMatchAny{From: set(n), To: set(n)}}
+	}
+	// The hot address sends a quarter of the transfer transactions, so its
+	// Transfer topic1 matches some of any transfer hash set.
+	hotTopics := func(n int) *indexerv2.HashSet {
+		s := topics(n - 1)
+		s.Hashes = append(s.Hashes, rbTopic(hot))
+		sortBytes(s.Hashes)
+		return s
+	}
+	// The OP deposits of L1 transaction k carry index i = 2000k + 17.
+	l1Hash := func(k int64) []byte {
+		a := md5.Sum([]byte(fmt.Sprintf("l1%d", k)))
+		b := md5.Sum([]byte(fmt.Sprintf("m1%d", k)))
+		return append(a[:], b[:]...)
 	}
 	cases = append(cases, []struct {
 		name string
@@ -282,16 +323,22 @@ func BenchmarkReadPaths(b *testing.B) {
 			r, e := v2.ListTokenTransfers(c, &indexerv2.ListTokenTransfersRequest{Filter: &indexerv2.TransferFilter{AnyParty: &indexerv2.AddressSet{Addresses: [][]byte{rbBytes(hot)}}}})
 			return nonEmpty(len(r.GetTransfers()), e)
 		}},
-		{"v2/logs-tx-hashes-100", func(c context.Context) error {
-			r, e := v2.ListLogs(c, &indexerv2.ListLogsRequest{Filter: &indexerv2.LogFilter{BlockRange: &indexerv2.BlockRange{FromBlock: u64(floor)}, TransactionHashes: transferTxs(100)}})
+		{"v2/logs-any-topic-tx-hashes-100", func(c context.Context) error {
+			r, e := v2.ListLogs(c, &indexerv2.ListLogsRequest{Filter: &indexerv2.LogFilter{AnyIndexedTopic: hotTopics(100), TransactionHashes: transferTxs(100)}})
 			return nonEmpty(len(r.GetLogs()), e)
 		}},
-		{"v2/logs-any-topic-100", func(c context.Context) error {
-			r, e := v2.ListLogs(c, &indexerv2.ListLogsRequest{Filter: &indexerv2.LogFilter{AnyIndexedTopic: topics(100)}})
+		{"v2/logs-any-topic-1000-blocks", func(c context.Context) error {
+			r, e := v2.ListLogs(c, &indexerv2.ListLogsRequest{Filter: &indexerv2.LogFilter{AnyIndexedTopic: hotTopics(100), BlockRange: &indexerv2.BlockRange{FromBlock: u64(head - 999), ToBlock: u64(head)}}})
 			return nonEmpty(len(r.GetLogs()), e)
 		}},
-		{"v2/history-30d-day", history(nil)},
-		{"v2/history-30d-day-filter-100", history(&indexerv2.TransactionFilter{MatchAny: &indexerv2.TransactionMatchAny{From: set(100), To: set(100)}})},
+		{"v2/op-deposits-by-l1-hash", func(c context.Context) error {
+			r, e := v2.ListOPDeposits(c, &indexerv2.ListOPDepositsRequest{L1TransactionHash: l1Hash(midTx / 2000)})
+			return nonEmpty(len(r.GetDeposits()), e)
+		}},
+		{"v2/history-30d-day", history(month(), indexerv2.TimeBucket_TIME_BUCKET_DAY, nil)},
+		{"v2/history-7d-hour", history(week(), indexerv2.TimeBucket_TIME_BUCKET_HOUR, nil)},
+		{"v2/history-30d-day-filter-100", history(month(), indexerv2.TimeBucket_TIME_BUCKET_DAY, matchSet(100))},
+		{"v2/history-30d-day-filter-1000", history(month(), indexerv2.TimeBucket_TIME_BUCKET_DAY, matchSet(1000))},
 		{"v2/chain-stats", func(c context.Context) error {
 			r, e := v2.GetChainStats(c, &indexerv2.GetChainStatsRequest{})
 			return nonEmpty(int(r.GetTotalTransactions()), e)
