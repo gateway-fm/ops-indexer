@@ -146,7 +146,9 @@ argument, left-padded to 32 bytes. Each set holds at most 4,096 entries, and
 they combine with the other log filters by AND. Logs carry no transaction-hash
 index by default, so the hashes are first resolved, in the same snapshot, to
 the retained blocks holding those transactions, and the log read seeks only
-those blocks. A hash without a retained transaction matches no log.
+those blocks. A hash without a retained transaction matches no log; a single
+`transaction_hash` without a transaction at or below the anchor answers no
+rows without reading any.
 `topic1`–`topic3` are not indexed either: `any_indexed_topic` is accepted only
 with `transaction_hashes`, `transaction_hash`, `block_number` or a
 `block_range` of at most 1,000 blocks, and is otherwise `INVALID_FILTER`.

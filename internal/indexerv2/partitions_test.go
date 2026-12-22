@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 // partitionedPool is migratedPool with the history cut into range partitions
@@ -238,3 +239,36 @@ func TestHashLookupLeavesRowsOutsideTheRangeUndecoded(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// A transaction-hash filter whose hash names no transaction at or below the
+// anchor matches no row, so the read issues no statement for its rows: logs
+// have no tx_hash index, and an any_indexed_topic read would walk every log
+// partition to find nothing.
+func TestMissingTransactionHashReadsNoRows(t *testing.T) {
+	pool := migratedPool(t)
+	seedHistory(t, pool, 50, 1_700_000_000)
+	missing := make([]byte, 32)
+	missing[0] = 0xee
+	topic := &pb.HashSet{Hashes: [][]byte{make([]byte, 32)}}
+	for _, f := range []*pb.LogFilter{{TransactionHash: missing}, {TransactionHash: missing, AnyIndexedTopic: topic}} {
+		for _, count := range []bool{false, true} {
+			rec := &statementTx{}
+			v := snapshotOn(t, pool, func(tx pgx.Tx) pgx.Tx { rec.Tx = tx; return rec }, 50)
+			v.head = 50
+			require.NoError(t, v.refineRequestScope(nil, nil, f.TransactionHash))
+			q := query{family: "logs", page: &pb.PageRequest{PageSize: 10}, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT, aggregate: count}
+			q.match = func(m proto.Message) bool { return matchesLog(f, m.(*pb.Log)) }
+			var err error
+			q.where, q.args, q.pinned, err = v.logQuery(f)
+			require.NoError(t, err)
+			rows, p, err := v.scan(q, count)
+			require.NoError(t, err)
+			require.Empty(t, rows)
+			require.Equal(t, pb.EndedAt_ENDED_AT_END_OF_RANGE, p.GetEndedAt())
+			require.Nil(t, p.GetNextStartAfter())
+			for _, s := range rec.sql {
+				require.NotContains(t, s, "FROM logs", "a statement read logs for a hash with no transaction")
+			}
+		}
+	}
+}

@@ -136,6 +136,35 @@ func TestV2Superset(t *testing.T) {
 				t.Fatalf("ListLogs accepted any_indexed_topic %s", name)
 			}
 		}
+		// One transaction hash or one block is a narrow enough selector too.
+		for name, c := range map[string]struct {
+			f    *indexerv2.LogFilter
+			want []uint64
+		}{
+			"transaction_hash":            {&indexerv2.LogFilter{TransactionHash: v2TxHash(2), AnyIndexedTopic: &indexerv2.HashSet{Hashes: [][]byte{v2Topic(a)}}}, []uint64{2}},
+			"transaction_hash, no match":  {&indexerv2.LogFilter{TransactionHash: v2TxHash(3), AnyIndexedTopic: &indexerv2.HashSet{Hashes: [][]byte{v2Topic(a)}}}, nil},
+			"unknown transaction_hash":    {&indexerv2.LogFilter{TransactionHash: v2Hash(0xdead), AnyIndexedTopic: &indexerv2.HashSet{Hashes: [][]byte{v2Topic(a)}}}, nil},
+			"block_number":                {&indexerv2.LogFilter{BlockNumber: ptrV2(uint64(4)), AnyIndexedTopic: &indexerv2.HashSet{Hashes: [][]byte{v2Topic(a)}}}, []uint64{4}},
+			"block_number, topic3":        {&indexerv2.LogFilter{BlockNumber: ptrV2(uint64(3)), AnyIndexedTopic: &indexerv2.HashSet{Hashes: [][]byte{v2Topic(b)}}}, []uint64{3}},
+			"block_number, no match":      {&indexerv2.LogFilter{BlockNumber: ptrV2(uint64(3)), AnyIndexedTopic: &indexerv2.HashSet{Hashes: [][]byte{v2Topic(a)}}}, nil},
+			"transaction_hash, its block": {&indexerv2.LogFilter{TransactionHash: v2TxHash(4), BlockNumber: ptrV2(uint64(4)), AnyIndexedTopic: &indexerv2.HashSet{Hashes: [][]byte{v2Topic(a)}}}, []uint64{4}},
+		} {
+			p, e := client.ListLogs(ctx, &indexerv2.ListLogsRequest{Filter: c.f})
+			if e != nil {
+				t.Fatalf("%s: %v", name, e)
+			}
+			var got []uint64
+			for _, l := range p.GetLogs() {
+				got = append(got, l.GetKey().GetBlockNumber())
+			}
+			if !reflect.DeepEqual(got, c.want) || p.GetPage().GetEndedAt() != indexerv2.EndedAt_ENDED_AT_END_OF_RANGE {
+				t.Fatalf("%s: logs in blocks %v (ended %v), want %v", name, got, p.GetPage().GetEndedAt(), c.want)
+			}
+			n, e := client.CountLogs(ctx, &indexerv2.CountLogsRequest{Filter: c.f})
+			if e != nil || n.GetCount() != uint64(len(c.want)) {
+				t.Fatalf("%s: CountLogs=%d err=%v, want %d", name, n.GetCount(), e, len(c.want))
+			}
+		}
 		for name, f := range map[string]*indexerv2.LogFilter{
 			"empty transaction_hashes": {TransactionHashes: &indexerv2.HashSet{}},
 			"empty any_indexed_topic":  {AnyIndexedTopic: &indexerv2.HashSet{}, BlockRange: bounded},

@@ -157,6 +157,9 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 		p.EndedAt = pb.EndedAt_ENDED_AT_END_OF_RANGE
 		return nil, p, nil
 	}
+	if s.noMatch {
+		return nil, p, nil
+	}
 	if q.pinned != nil {
 		if len(q.pinned) == 0 {
 			return nil, p, nil

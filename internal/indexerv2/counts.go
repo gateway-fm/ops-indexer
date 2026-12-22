@@ -70,7 +70,7 @@ func (s *Service) countTransactionsSQL(ctx context.Context, r *pb.CountTransacti
 	out := &pb.CountResponse{Page: page}
 	if v.emptyScope {
 		page.EndedAt = pb.EndedAt_ENDED_AT_END_OF_RANGE
-	} else if from <= to {
+	} else if from <= to && !v.noMatch {
 		where, args := txSourceWhere(filter)
 		for i := range args {
 			where = strings.ReplaceAll(where, fmt.Sprintf("@%d@", i+1), fmt.Sprintf("$%d", i+3))

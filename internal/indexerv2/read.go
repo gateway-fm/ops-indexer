@@ -154,7 +154,10 @@ type snapshot struct {
 	rows, charged, scanned                                  int
 	effectiveRange                                          *pb.BlockRange
 	emptyScope                                              bool
-	coverage                                                blockCoverageRead
+	// noMatch: the request's transaction hash names no transaction at or
+	// below the anchor, so no row can match and none is read.
+	noMatch  bool
+	coverage blockCoverageRead
 }
 
 func (s *snapshot) close() { s.cleanup(); s.cancel() }
@@ -444,8 +447,10 @@ func optionalExactBlock(filter any) *uint64 {
 
 // Intersect literal and proven-parent selectors before applying retention.
 // Unknown hashes leave the original scope unchanged: they never imply an
-// invented complete empty history. The lookup and all subsequent proof/query
-// work share this snapshot and the original call deadline.
+// invented complete empty history. Every row of the read must carry the hash,
+// though, so an unknown one marks the read noMatch: its rows are not read.
+// The lookup and all subsequent proof/query work share this snapshot and the
+// original call deadline.
 func (s *snapshot) refineRequestScope(base *pb.BlockRange, exact *uint64, hash []byte) error {
 	var parent *uint64
 	if hash != nil {
@@ -476,6 +481,7 @@ func (s *snapshot) refineRequestScope(base *pb.BlockRange, exact *uint64, hash [
 		if found > 1 {
 			return dataError()
 		}
+		s.noMatch = found == 0
 	}
 	if exact == nil && parent == nil {
 		return nil
