@@ -451,6 +451,12 @@ func BenchmarkReadPaths(b *testing.B) {
 			r, e := v2.ListTransactions(c, &indexerv2.ListTransactionsRequest{Read: behind})
 			return nonEmpty(len(r.GetTransactions()), e)
 		}},
+		// A small address set on a chain whose creations (1% of transactions)
+		// far outnumber its rows: any_party also admits every creation.
+		{"v2/address-small-set-with-creations", func(c context.Context) error {
+			r, e := v2.ListTransactions(c, &indexerv2.ListTransactionsRequest{Filter: &indexerv2.TransactionFilter{AnyParty: set(3)}})
+			return nonEmpty(len(r.GetTransactions()), e)
+		}},
 		{"v2/past-match-any-list-100-to-mid", func(c context.Context) error {
 			f := &indexerv2.TransactionFilter{BlockRange: &indexerv2.BlockRange{FromBlock: u64(floor), ToBlock: u64(mid)},
 				MatchAny: &indexerv2.TransactionMatchAny{From: set(100), To: set(100), TransactionHashes: hashSet(10, 997)}}

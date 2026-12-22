@@ -13,7 +13,13 @@ package grpcserver
 //	  go test ./internal/grpcserver -run '^TestReadDiffCompare$' -count=1 -v
 //
 // READ_DIFF_ONLY runs only the requests whose name contains it (to look into
-// one, not to compare). Run it on each state the corpus is meant to cover: the seeded history, the
+// one, not to compare). A base answer over its own limits (statement timeout,
+// count or HOUR budget) is compared through a base build with those limits
+// raised: TestReadDiffCompare writes the names needing it to READ_DIFF_NEED,
+// TestReadDiffRun answers only the names listed in READ_DIFF_NAMES, and
+// READ_DIFF_BASE_RAISED gives those answers to the comparison, which then
+// requires them identical to the head's. Run it on each state the corpus is
+// meant to cover: the seeded history, the
 // history with its lowest blocks deleted (an index floor above 0) and with
 // them pruned (prune_state set). The file is self-contained so it can be
 // copied into an older tree to build the base. A difference the corpus
@@ -26,6 +32,7 @@ import (
 	"crypto/md5"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"sort"
@@ -57,21 +64,30 @@ const (
 	// bucket may differ, and only downward.
 	rdWeekFromStart = "WEEK from the start's day"
 	// Fix 5: a filter no transaction matches (an empty transaction_types,
-	// destinations or any_party set). The head answers with nothing at once;
-	// the base answered the same, or scanned to its budget (empty pages with
-	// a cursor, COUNT_BUDGET_EXCEEDED, READ_BUDGET_EXCEEDED).
+	// destinations or any_party set). The head answers with nothing at once,
+	// ending the range; the base found nothing either, in pages that stop at
+	// its scan budget, and ended the range alike (with its limits raised when
+	// it ran out of them).
 	rdMatchesNothing = "filter matches nothing"
 	// Fix 6: unfiltered HOUR history has a 1,500,000-block budget; the base
-	// had 250,000 and answered COUNT_BUDGET_EXCEEDED past it.
+	// had 250,000. With its budget raised, the base answer is identical.
 	rdHourBudget = "HOUR block budget"
 )
 
 // rdTimedOut is the one difference any request may show: the base ran out
 // of its statement timeout or count budget (DATASET_UNAVAILABLE,
-// READ_DEADLINE_EXCEEDED, COUNT_BUDGET_EXCEEDED) where the head answers.
-// That is the slowness RD-1721 removes (fix 2's unknown transaction hash
-// among it), never a different answer.
-const rdTimedOut = "base over its time or count budget, head answers"
+// READ_DEADLINE_EXCEEDED, COUNT_BUDGET_EXCEEDED, READ_BUDGET_EXCEEDED) where
+// the head answers, and the base with those limits raised answers exactly as
+// the head does. That is the slowness RD-1721 removes.
+const rdTimedOut = "base over its limits, identical with them raised"
+
+// rdPageCap bounds the pages read per request; a read stops earlier at the
+// end of its range. Internal-call any_party reads, whose pages differ by
+// design, read up to rdAllPages pages of 100.
+const (
+	rdPageCap  = 20
+	rdAllPages = 300
+)
 
 type rdCase struct {
 	name   string
@@ -90,7 +106,9 @@ type rdRecord struct {
 	Pages   [][]byte `json:"pages"`
 	Code    uint32   `json:"code"`
 	Reason  string   `json:"reason,omitempty"`
-	Millis  float64  `json:"ms"`
+	// Meta is the error's metadata (history_from_block of HISTORY_PRUNED).
+	Meta   map[string]string `json:"meta,omitempty"`
+	Millis float64           `json:"ms"`
 }
 
 var rdService = indexerv2.File_chain_indexer_v2_service_proto.Services().ByName("IndexerService")
@@ -147,13 +165,13 @@ func rdNext(req, resp proto.Message) proto.Message {
 	return next
 }
 
-func rdReason(err error) string {
+func rdReason(err error) (string, map[string]string) {
 	for _, d := range status.Convert(err).Details() {
 		if i, ok := d.(*errdetails.ErrorInfo); ok {
-			return i.GetReason()
+			return i.GetReason(), i.GetMetadata()
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func TestReadDiffRun(t *testing.T) {
@@ -187,6 +205,23 @@ func TestReadDiffRun(t *testing.T) {
 	}
 	defer conn.Close()
 	cases := rdCorpus(t, ctx, indexerv2.NewIndexerServiceClient(conn))
+	if path := os.Getenv("READ_DIFF_NAMES"); path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := map[string]bool{}
+		for _, n := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			names[n] = n != ""
+		}
+		var some []rdCase
+		for _, c := range cases {
+			if names[c.name] {
+				some = append(some, c)
+			}
+		}
+		cases = some
+	}
 	if only := os.Getenv("READ_DIFF_ONLY"); only != "" {
 		var some []rdCase
 		for _, c := range cases {
@@ -214,7 +249,8 @@ func TestReadDiffRun(t *testing.T) {
 		for p := 0; p < max(c.pages, 1) && req != nil; p++ {
 			resp, err := rdInvoke(ctx, conn, c.method, req)
 			if err != nil {
-				rec.Code, rec.Reason = uint32(status.Code(err)), rdReason(err)
+				rec.Code = uint32(status.Code(err))
+				rec.Reason, rec.Meta = rdReason(err)
 				break
 			}
 			b, err := det.Marshal(resp)
@@ -351,7 +387,7 @@ func rdCorpus(t *testing.T, ctx context.Context, client indexerv2.IndexerService
 		for _, r := range ranges {
 			for _, o := range orders {
 				add(fmt.Sprintf("blocks %s %s %v", rd.name, r.name, o), "ListBlocks",
-					&indexerv2.ListBlocksRequest{Read: rd.rc, BlockRange: r.r, Page: &indexerv2.PageRequest{Order: o}}, 3, "")
+					&indexerv2.ListBlocksRequest{Read: rd.rc, BlockRange: r.r, Page: &indexerv2.PageRequest{Order: o}}, rdPageCap, "")
 			}
 		}
 	}
@@ -390,6 +426,13 @@ func rdCorpus(t *testing.T, ctx context.Context, client indexerv2.IndexerService
 		{"last hour", &indexerv2.TransactionFilter{TimeRange: &indexerv2.TimeRange{FromTimestamp: u(headTS - 3600)}}, ""},
 		{"hot types 2", &indexerv2.TransactionFilter{AnyParty: set(hot), TransactionTypes: &indexerv2.TransactionTypeSet{Types: []uint32{2}}}, ""},
 	}
+	// A filter only Go decides, matching nothing or almost nothing, reads
+	// every row of its range: those take the narrow ranges, which still end
+	// at the head, inside the history and across its floor.
+	narrow := map[string]bool{"recent": true, "past 1000": true, "one block": true, "across floor": true}
+	scansAll := func(name string) bool {
+		return name == "types 0" || name == "types empty" || name == "destinations empty" || name == "any_party empty" || name == "destinations interval"
+	}
 	withRange := func(f *indexerv2.TransactionFilter, r *indexerv2.BlockRange) *indexerv2.TransactionFilter {
 		c := proto.Clone(f).(*indexerv2.TransactionFilter)
 		c.BlockRange = r
@@ -397,9 +440,12 @@ func rdCorpus(t *testing.T, ctx context.Context, client indexerv2.IndexerService
 	}
 	for _, tf := range txFilters {
 		for _, r := range ranges {
+			if scansAll(tf.name) && !narrow[r.name] {
+				continue
+			}
 			for _, o := range orders {
 				add(fmt.Sprintf("transactions %s %s %v", tf.name, r.name, o), "ListTransactions",
-					&indexerv2.ListTransactionsRequest{Filter: withRange(tf.f, r.r), Page: &indexerv2.PageRequest{Order: o}}, 3, tf.class)
+					&indexerv2.ListTransactionsRequest{Filter: withRange(tf.f, r.r), Page: &indexerv2.PageRequest{Order: o}}, rdPageCap, tf.class)
 			}
 			for _, rd := range []int{0, 2} {
 				add(fmt.Sprintf("count transactions %s %s %s", tf.name, r.name, reads[rd].name), "CountTransactions",
@@ -407,15 +453,35 @@ func rdCorpus(t *testing.T, ctx context.Context, client indexerv2.IndexerService
 			}
 		}
 		for _, rd := range reads[1:] {
+			if scansAll(tf.name) {
+				continue
+			}
 			add(fmt.Sprintf("transactions %s %s", tf.name, rd.name), "ListTransactions",
-				&indexerv2.ListTransactionsRequest{Read: rd.rc, Filter: tf.f}, 3, tf.class)
+				&indexerv2.ListTransactionsRequest{Read: rd.rc, Filter: tf.f}, rdPageCap, tf.class)
 		}
 	}
 	for _, size := range []int32{1, 100} {
 		for _, tf := range txFilters[:2] {
 			for _, o := range orders {
 				add(fmt.Sprintf("transactions %s page %d %v", tf.name, size, o), "ListTransactions",
-					&indexerv2.ListTransactionsRequest{Filter: tf.f, Page: &indexerv2.PageRequest{PageSize: size, Order: o}}, 3, tf.class)
+					&indexerv2.ListTransactionsRequest{Filter: tf.f, Page: &indexerv2.PageRequest{PageSize: size, Order: o}}, rdPageCap, tf.class)
+			}
+		}
+	}
+
+	// A read_at 40,000 blocks behind the head, as every later page of a paged
+	// read gets, with each range and order.
+	behind := reads[2]
+	pastTx := map[string]bool{"none": true, "any_party hot": true, "any_party 3": true, "any_party contract": true, "from hot": true,
+		"match_any from 10": true, "transaction_hashes 100": true, "types 2": true, "last hour": true}
+	for _, tf := range txFilters {
+		if !pastTx[tf.name] {
+			continue
+		}
+		for _, r := range ranges {
+			for _, o := range orders {
+				add(fmt.Sprintf("transactions %s %s %v %s", tf.name, r.name, o, behind.name), "ListTransactions",
+					&indexerv2.ListTransactionsRequest{Read: behind.rc, Filter: withRange(tf.f, r.r), Page: &indexerv2.PageRequest{Order: o}}, rdPageCap, tf.class)
 			}
 		}
 	}
@@ -450,11 +516,20 @@ func rdCorpus(t *testing.T, ctx context.Context, client indexerv2.IndexerService
 			f := proto.Clone(lf.f).(*indexerv2.LogFilter)
 			f.BlockRange = r.r
 			for _, o := range orders {
-				add(fmt.Sprintf("logs %s %s %v", lf.name, r.name, o), "ListLogs", &indexerv2.ListLogsRequest{Filter: f, Page: &indexerv2.PageRequest{Order: o}}, 3, "")
+				add(fmt.Sprintf("logs %s %s %v", lf.name, r.name, o), "ListLogs", &indexerv2.ListLogsRequest{Filter: f, Page: &indexerv2.PageRequest{Order: o}}, rdPageCap, "")
 			}
 			add(fmt.Sprintf("count logs %s %s", lf.name, r.name), "CountLogs", &indexerv2.CountLogsRequest{Filter: f}, 1, "")
 		}
-		add(fmt.Sprintf("logs %s behind 40000", lf.name), "ListLogs", &indexerv2.ListLogsRequest{Read: reads[2].rc, Filter: lf.f}, 3, "")
+		add(fmt.Sprintf("logs %s behind 40000", lf.name), "ListLogs", &indexerv2.ListLogsRequest{Read: reads[2].rc, Filter: lf.f}, rdPageCap, "")
+		if lf.name == "none" || lf.name == "address" || lf.name == "topic1 hot" || lf.name == "transaction_hashes 100" || lf.name == "any_indexed_topic" || lf.name == "block_number" {
+			for _, r := range ranges {
+				f := proto.Clone(lf.f).(*indexerv2.LogFilter)
+				f.BlockRange = r.r
+				for _, o := range orders {
+					add(fmt.Sprintf("logs %s %s %v %s", lf.name, r.name, o, behind.name), "ListLogs", &indexerv2.ListLogsRequest{Read: behind.rc, Filter: f, Page: &indexerv2.PageRequest{Order: o}}, rdPageCap, "")
+				}
+			}
+		}
 	}
 
 	// Token transfers.
@@ -481,11 +556,20 @@ func rdCorpus(t *testing.T, ctx context.Context, client indexerv2.IndexerService
 			f := proto.Clone(tf.f).(*indexerv2.TransferFilter)
 			f.BlockRange = r.r
 			for _, o := range orders {
-				add(fmt.Sprintf("transfers %s %s %v", tf.name, r.name, o), "ListTokenTransfers", &indexerv2.ListTokenTransfersRequest{Filter: f, Page: &indexerv2.PageRequest{Order: o}}, 3, "")
+				add(fmt.Sprintf("transfers %s %s %v", tf.name, r.name, o), "ListTokenTransfers", &indexerv2.ListTokenTransfersRequest{Filter: f, Page: &indexerv2.PageRequest{Order: o}}, rdPageCap, "")
 			}
 			add(fmt.Sprintf("count transfers %s %s", tf.name, r.name), "CountTokenTransfers", &indexerv2.CountTokenTransfersRequest{Filter: f}, 1, "")
 		}
-		add(fmt.Sprintf("transfers %s behind 40000", tf.name), "ListTokenTransfers", &indexerv2.ListTokenTransfersRequest{Read: reads[2].rc, Filter: tf.f}, 3, "")
+		add(fmt.Sprintf("transfers %s behind 40000", tf.name), "ListTokenTransfers", &indexerv2.ListTokenTransfersRequest{Read: reads[2].rc, Filter: tf.f}, rdPageCap, "")
+		if tf.name == "none" || tf.name == "any_party hot" || tf.name == "any_party 3" || tf.name == "tokens" {
+			for _, r := range ranges {
+				f := proto.Clone(tf.f).(*indexerv2.TransferFilter)
+				f.BlockRange = r.r
+				for _, o := range orders {
+					add(fmt.Sprintf("transfers %s %s %v %s", tf.name, r.name, o, behind.name), "ListTokenTransfers", &indexerv2.ListTokenTransfersRequest{Read: behind.rc, Filter: f, Page: &indexerv2.PageRequest{Order: o}}, rdPageCap, "")
+				}
+			}
+		}
 	}
 
 	// Internal calls. any_party is the accepted difference: read 30 pages of
@@ -510,16 +594,21 @@ func rdCorpus(t *testing.T, ctx context.Context, client indexerv2.IndexerService
 		{"block_number", &indexerv2.InternalFilter{BlockNumber: u(call.GetKey().GetBlockNumber())}, ""},
 	}
 	for _, it := range internalFilters {
-		pages, size := 3, int32(0)
+		pages, size := rdPageCap, int32(0)
 		if it.class != "" {
-			pages, size = 30, 100
+			pages, size = rdAllPages, 100
 		}
 		for _, r := range ranges {
 			f := proto.Clone(it.f).(*indexerv2.InternalFilter)
 			f.BlockRange = r.r
 			for _, o := range orders {
-				add(fmt.Sprintf("internals %s %s %v", it.name, r.name, o), "ListInternalTransactions",
-					&indexerv2.ListInternalTransactionsRequest{Filter: f, Page: &indexerv2.PageRequest{Order: o, PageSize: size}}, pages, it.class)
+				for _, rd := range []struct {
+					name string
+					rc   *indexerv2.ReadContext
+				}{{"", nil}, {" " + behind.name, behind.rc}} {
+					add(fmt.Sprintf("internals %s %s %v%s", it.name, r.name, o, rd.name), "ListInternalTransactions",
+						&indexerv2.ListInternalTransactionsRequest{Read: rd.rc, Filter: f, Page: &indexerv2.PageRequest{Order: o, PageSize: size}}, pages, it.class)
+				}
 			}
 		}
 	}
@@ -588,10 +677,17 @@ func rdCorpus(t *testing.T, ctx context.Context, client indexerv2.IndexerService
 	}
 
 	// Creations, first activity and counterparties.
+	verified := true
 	for _, r := range ranges {
 		for _, o := range orders {
-			add(fmt.Sprintf("contracts %s %v", r.name, o), "ListContracts", &indexerv2.ListContractsRequest{BlockRange: r.r, Page: &indexerv2.PageRequest{Order: o}}, 3, "")
-			add(fmt.Sprintf("tokens %s %v", r.name, o), "ListTokens", &indexerv2.ListTokensRequest{BlockRange: r.r, Page: &indexerv2.PageRequest{Order: o}}, 3, "")
+			for _, rd := range []struct {
+				name string
+				rc   *indexerv2.ReadContext
+			}{{"", nil}, {" " + behind.name, behind.rc}} {
+				add(fmt.Sprintf("contracts %s %v%s", r.name, o, rd.name), "ListContracts", &indexerv2.ListContractsRequest{Read: rd.rc, BlockRange: r.r, Page: &indexerv2.PageRequest{Order: o}}, rdPageCap, "")
+				add(fmt.Sprintf("tokens %s %v%s", r.name, o, rd.name), "ListTokens", &indexerv2.ListTokensRequest{Read: rd.rc, BlockRange: r.r, Page: &indexerv2.PageRequest{Order: o}}, rdPageCap, "")
+			}
+			add(fmt.Sprintf("contracts %s %v verified", r.name, o), "ListContracts", &indexerv2.ListContractsRequest{BlockRange: r.r, Verified: &verified, Page: &indexerv2.PageRequest{Order: o, PageSize: 5}}, rdPageCap, "")
 		}
 		for _, f := range []struct {
 			name  string
@@ -604,13 +700,16 @@ func rdCorpus(t *testing.T, ctx context.Context, client indexerv2.IndexerService
 			}
 			add(fmt.Sprintf("first activity%s %s", f.name, r.name), "BatchFirstActivity",
 				&indexerv2.BatchFirstActivityRequest{Targets: set(hot, sparse, rdContract(3)), Filter: tf}, 1, f.class)
+			add(fmt.Sprintf("first activity%s %s %s", f.name, r.name, behind.name), "BatchFirstActivity",
+				&indexerv2.BatchFirstActivityRequest{Read: behind.rc, Targets: set(hot, sparse, rdContract(3)), Filter: tf}, 1, f.class)
 		}
 		add(fmt.Sprintf("counterparties %s", r.name), "ListCounterparties", &indexerv2.ListCounterpartiesRequest{Targets: set(sparse), BlockRange: r.r}, 1, "")
+		add(fmt.Sprintf("counterparties %s %s", r.name, behind.name), "ListCounterparties", &indexerv2.ListCounterpartiesRequest{Read: behind.rc, Targets: set(sparse), BlockRange: r.r}, 1, "")
 	}
 	// Reads pinned to a run floor above the index's.
-	add("transactions pinned floor", "ListTransactions", &indexerv2.ListTransactionsRequest{Read: pinned}, 3, "")
+	add("transactions pinned floor", "ListTransactions", &indexerv2.ListTransactionsRequest{Read: pinned}, rdPageCap, "")
 	add("count transactions pinned floor", "CountTransactions", &indexerv2.CountTransactionsRequest{Read: pinned, Filter: &indexerv2.TransactionFilter{BlockRange: &indexerv2.BlockRange{FromBlock: u(floor)}}}, 1, "")
-	add("logs pinned floor asc", "ListLogs", &indexerv2.ListLogsRequest{Read: pinned, Page: &indexerv2.PageRequest{Order: indexerv2.Order_ORDER_ASCENDING}}, 3, "")
+	add("logs pinned floor asc", "ListLogs", &indexerv2.ListLogsRequest{Read: pinned, Page: &indexerv2.PageRequest{Order: indexerv2.Order_ORDER_ASCENDING}}, rdPageCap, "")
 	return cases
 }
 
@@ -647,7 +746,7 @@ func rdPages(t *testing.T, r rdRecord) []proto.Message {
 }
 
 func rdSame(t *testing.T, a, b rdRecord) bool {
-	if a.Code != b.Code || a.Reason != b.Reason || len(a.Pages) != len(b.Pages) {
+	if a.Code != b.Code || a.Reason != b.Reason || len(a.Pages) != len(b.Pages) || !maps.Equal(a.Meta, b.Meta) {
 		return false
 	}
 	pa, pb := rdPages(t, a), rdPages(t, b)
@@ -721,79 +820,115 @@ func rdTimedOutCode(r rdRecord) bool {
 	return false
 }
 
-// rdAllowed returns the class of an allowed difference between base and
-// head, or "" when the difference is not one the corpus allows.
-func rdAllowed(t *testing.T, base, head rdRecord) string {
-	if head.Code != 0 {
-		return "" // the head never fails where the builds may differ
+// rdOverLimits reports a base answer that stopped at one of its limits: the
+// statement timeout, the call deadline, or a count or scan budget.
+func rdOverLimits(r rdRecord) bool {
+	return rdTimedOutCode(r) || codes.Code(r.Code) == codes.ResourceExhausted && r.Reason == "READ_BUDGET_EXCEEDED"
+}
+
+// rdFinal is the page info of a read's last page.
+func rdFinal(pages []proto.Message) *indexerv2.PageInfo {
+	if len(pages) == 0 {
+		return nil
 	}
+	return rdPage(pages[len(pages)-1])
+}
+
+// rdAllowed returns the class of an allowed difference between base and
+// head, or "" when it is not one the corpus allows. raised is the base's
+// answer with its limits raised, if one was recorded; need reports that the
+// comparison needs one.
+func rdAllowed(t *testing.T, base, head rdRecord, raised *rdRecord) (class string, need bool) {
+	if head.Code != 0 {
+		return "", false // the head never fails where the builds may differ
+	}
+	h := rdPages(t, head)
 	switch base.Class {
 	case rdInternalAnyParty:
-		if base.Code != 0 && !rdTimedOutCode(base) {
-			return ""
+		if rdOverLimits(base) {
+			if raised == nil {
+				return "", true
+			}
+			base = *raised
 		}
-		b, h := rdPages(t, base), rdPages(t, head)
+		if base.Code != 0 {
+			return "", false
+		}
+		b := rdPages(t, base)
 		rb, rh := rdRows(b), rdRows(h)
-		n := min(len(rb), len(rh))
-		for i := 0; i < n; i++ {
+		for i := 0; i < min(len(rb), len(rh)); i++ {
 			if !proto.Equal(rb[i], rh[i]) {
-				return ""
+				return "", false
 			}
 		}
-		if base.Code == 0 && rdEnded(b) && rdEnded(h) {
-			if len(rb) != len(rh) || rdPage(b[len(b)-1]).GetEndedAt() != rdPage(h[len(h)-1]).GetEndedAt() {
-				return ""
+		// A build that ended the range returned every call: the other must
+		// end with the same calls and the same end, or, short of its page
+		// cap, not have run past them.
+		switch {
+		case rdEnded(b) && rdEnded(h):
+			if len(rb) != len(rh) || !proto.Equal(rdFinal(b), rdFinal(h)) {
+				return "", false
+			}
+		case rdEnded(b):
+			return "", false // the head stopped at its page cap: raise rdAllPages
+		case rdEnded(h):
+			if len(rb) > len(rh) {
+				return "", false
 			}
 		}
-		// A build that ended the range has every row; the other's rows so
-		// far must not run past them.
-		if rdEnded(h) && len(rb) > len(rh) || base.Code == 0 && rdEnded(b) && len(rh) > len(rb) {
-			return ""
-		}
-		return rdInternalAnyParty
+		return rdInternalAnyParty, false
 	case rdWeekFromStart:
 		if base.Code != 0 {
-			return ""
+			return "", false
 		}
-		b, h := rdPages(t, base)[0].(*indexerv2.GetTransactionHistoryResponse), rdPages(t, head)[0].(*indexerv2.GetTransactionHistoryResponse)
-		if !proto.Equal(b.GetPage(), h.GetPage()) || len(b.GetBuckets()) != len(h.GetBuckets()) || len(b.GetBuckets()) == 0 {
-			return ""
+		b, hh := rdPages(t, base)[0].(*indexerv2.GetTransactionHistoryResponse), h[0].(*indexerv2.GetTransactionHistoryResponse)
+		if !proto.Equal(b.GetPage(), hh.GetPage()) || len(b.GetBuckets()) != len(hh.GetBuckets()) || len(b.GetBuckets()) == 0 {
+			return "", false
 		}
 		for i := range b.GetBuckets() {
-			bb, hb := b.GetBuckets()[i], h.GetBuckets()[i]
+			bb, hb := b.GetBuckets()[i], hh.GetBuckets()[i]
 			if bb.GetStartTimestamp() != hb.GetStartTimestamp() || i > 0 && bb.GetTransactionCount() != hb.GetTransactionCount() || hb.GetTransactionCount() > bb.GetTransactionCount() {
-				return ""
+				return "", false
 			}
 		}
-		return rdWeekFromStart
+		return rdWeekFromStart, false
 	case rdMatchesNothing:
-		h := rdPages(t, head)
 		if !rdNothing(h) || !rdEnded(h) {
-			return ""
+			return "", false
 		}
-		if base.Code != 0 {
-			// Scanning to the budget for nothing: a count or a retained
-			// aggregate's budget, or the timeout.
-			if rdTimedOutCode(base) || codes.Code(base.Code) == codes.ResourceExhausted && base.Reason == "READ_BUDGET_EXCEEDED" {
-				return rdMatchesNothing
+		b := rdPages(t, base)
+		if rdOverLimits(base) || base.Code == 0 && !rdEnded(b) {
+			// The base stopped at a limit or at the page cap before the end
+			// of its range: its raised answer must end it alike.
+			if raised == nil {
+				return "", true
 			}
-			return ""
+			base, b = *raised, rdPages(t, *raised)
 		}
-		// The base found nothing too, in pages that may stop at its budget.
-		if !rdNothing(rdPages(t, base)) {
-			return ""
+		if base.Code != 0 || !rdNothing(b) || !rdEnded(b) {
+			return "", false
 		}
-		return rdMatchesNothing
-	case rdHourBudget:
-		if codes.Code(base.Code) == codes.ResourceExhausted && base.Reason == "COUNT_BUDGET_EXCEEDED" {
-			return rdHourBudget
+		// The end of the range is the same: END_OF_RANGE, RETENTION_FLOOR
+		// or INDEX_FLOOR, and the anchor and floors with it.
+		fb, fh := proto.Clone(rdFinal(b)).(*indexerv2.PageInfo), proto.Clone(rdFinal(h)).(*indexerv2.PageInfo)
+		if !proto.Equal(fb, fh) {
+			return "", false
 		}
-		return ""
+		return rdMatchesNothing, false
 	}
-	if rdTimedOutCode(base) {
-		return rdTimedOut
+	if rdOverLimits(base) {
+		if raised == nil {
+			return "", true
+		}
+		if !rdSame(t, *raised, head) {
+			return "", false
+		}
+		if base.Class == rdHourBudget {
+			return rdHourBudget, false
+		}
+		return rdTimedOut, false
 	}
-	return ""
+	return "", false
 }
 
 func TestReadDiffCompare(t *testing.T) {
@@ -805,6 +940,13 @@ func TestReadDiffCompare(t *testing.T) {
 	if len(base) != len(head) {
 		t.Fatalf("%d base answers, %d head answers: not the same corpus", len(base), len(head))
 	}
+	raised := map[string]rdRecord{}
+	if path := os.Getenv("READ_DIFF_BASE_RAISED"); path != "" {
+		for _, r := range rdLoad(t, path) {
+			raised[r.Name] = r
+		}
+	}
+	var need []string
 	allowed := map[string]int{}
 	same := 0
 	var unexplained []string
@@ -817,7 +959,15 @@ func TestReadDiffCompare(t *testing.T) {
 			same++
 			continue
 		}
-		if why := rdAllowed(t, b, h); why != "" {
+		var r *rdRecord
+		if x, ok := raised[b.Name]; ok {
+			r = &x
+		}
+		why, needs := rdAllowed(t, b, h, r)
+		if needs {
+			need = append(need, b.Name)
+		}
+		if why != "" {
 			allowed[why]++
 			if os.Getenv("READ_DIFF_VERBOSE") != "" {
 				t.Logf("allowed (%s): %s", why, b.Name)
@@ -834,6 +984,14 @@ func TestReadDiffCompare(t *testing.T) {
 	sort.Strings(classes)
 	t.Logf("%d requests compared: %d identical, %d different, %d of them allowed (%s)",
 		len(base), same, len(base)-same, len(base)-same-len(unexplained), strings.Join(classes, "; "))
+	if path := os.Getenv("READ_DIFF_NEED"); path != "" {
+		if err := os.WriteFile(path, []byte(strings.Join(need, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(need) > 0 {
+		t.Logf("%d answers need the base with its limits raised (READ_DIFF_NEED)", len(need))
+	}
 	for _, u := range unexplained {
 		t.Error(u)
 	}

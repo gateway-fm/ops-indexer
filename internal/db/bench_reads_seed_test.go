@@ -17,6 +17,9 @@ package db
 //     grows with the history: 1M transactions span 12 partitions, 10M span 112;
 //   - token transfers (with their Transfer log) on 4% of transactions, an
 //     internal call on half of them, an OP deposit on 0.1%;
+//   - contract creations (to_address NULL) for about 1% of transactions, each
+//     with its contracts row, and the named contracts and tokens spread over
+//     the history (below a later prune watermark too);
 //   - one address (0x…07) sending 2% of all transactions, a quarter of the
 //     token transfers among them, spread evenly over the history, for address
 //     feeds with deep pages.
@@ -163,7 +166,7 @@ func TestReadBenchSeed(t *testing.T) {
 		run(fmt.Sprintf(`ALTER TABLE rb_chunk ADD COLUMN sender text, ADD COLUMN recipient text, ADD COLUMN transfer_to text;
 			UPDATE rb_chunk SET
 			  sender = CASE WHEN i %% 100 IN (0, 3) THEN %s ELSE %s END,
-			  recipient = CASE WHEN i %% 25 = 3 THEN %s WHEN h2 %% 10 < 4 THEN %s ELSE %s END,
+			  recipient = CASE WHEN i %% 25 = 3 THEN %s WHEN i %% 97 = 11 THEN NULL WHEN h2 %% 10 < 4 THEN %s ELSE %s END,
 			  transfer_to = CASE WHEN i %% 25 = 3 THEN %s END`,
 			hot, rbEOAOf("h % "+strconv.FormatInt(pool, 10)),
 			rbContractOf("h2 % 5"), rbContractOf("h2 % 50"), rbEOAOf("h2 % "+strconv.FormatInt(pool, 10)),
@@ -182,7 +185,7 @@ func TestReadBenchSeed(t *testing.T) {
 			SELECT hash, k, recipient, sender, transfer_to, h % 1000000, n, ts, 'transfer', 'ERC20'
 			FROM rb_chunk WHERE transfer_to IS NOT NULL`)
 		run(fmt.Sprintf(`INSERT INTO internal_transactions(tx_hash,block_number,trace_address,from_address,to_address,value,gas,gas_used,input,output,call_type,timestamp)
-			SELECT hash, n, '0', recipient, %s, 0, 50000, 20000, '0x', '0x', 'call', ts
+			SELECT hash, n, '0', COALESCE(recipient, sender), %s, 0, 50000, 20000, '0x', '0x', 'call', ts
 			FROM rb_chunk WHERE h %% 2 = 0`, rbContractOf("(h / 3) % 50")))
 		run(`INSERT INTO op_deposits(l2_tx_hash,l1_block_number,l1_block_timestamp,l1_tx_hash,l1_tx_origin)
 			SELECT hash, 1000000 + n / 6, ts - 30, '0x' || md5('l1' || (i / 2000)) || md5('m1' || (i / 2000)), sender
@@ -209,12 +212,16 @@ func TestReadBenchSeed(t *testing.T) {
 			UNION ALL SELECT to_address, 0, 0, 0, 1 FROM token_transfers WHERE to_address <> from_address
 		) x GROUP BY a`, want)
 	exec(fmt.Sprintf(`UPDATE address_stats SET is_contract = true WHERE address IN (SELECT %s FROM generate_series(0, 49) c)`, rbContractOf("c")))
+	// The 50 named contracts spread over the history, and one contract per
+	// creation transaction (about 1% of them, to_address NULL), at its block.
 	exec(fmt.Sprintf(`INSERT INTO contracts(address,bytecode,creator,creation_tx,block_number,is_verified)
-		SELECT %s, '0x6080', %s, '0x' || md5('t' || c) || md5('u' || c), 1, c %% 2 = 0 FROM generate_series(0, 49) c`, rbContractOf("c"), rbEOAOf("1")))
+		SELECT %s, '0x6080', %s, '0x' || md5('t' || c) || md5('u' || c), 1 + c * ($1 / 50), c %% 2 = 0 FROM generate_series(0, 49) c`, rbContractOf("c"), rbEOAOf("1")), want)
+	exec(`INSERT INTO contracts(address,bytecode,creator,creation_tx,block_number,is_verified)
+		SELECT '0xcd' || substr(hash, 3, 38), '0x6080', from_address, hash, block_number, block_number % 3 = 0 FROM transactions WHERE to_address IS NULL`)
 	exec(fmt.Sprintf(`INSERT INTO tokens(address,symbol,name,decimals,token_type,total_supply,holder_count,transfer_count,block_number)
 		SELECT %s, 'T' || c, 'Token ' || c, 18, CASE WHEN c = 5 THEN 'ERC721' ELSE 'ERC20' END, 1000000000,
-		       CASE WHEN c = 0 THEN 50000 WHEN c = 5 THEN 20000 ELSE 1000 END, $1 / 125, 1
-		FROM generate_series(0, 5) c`, rbContractOf("c")), want*int64(readBenchTxsPerBlock))
+		       CASE WHEN c = 0 THEN 50000 WHEN c = 5 THEN 20000 ELSE 1000 END, $1 / 125, 1 + c * ($2 / 6)
+		FROM generate_series(0, 5) c`, rbContractOf("c")), want*int64(readBenchTxsPerBlock), want)
 	exec(fmt.Sprintf(`INSERT INTO token_balances_current(token_address,address,balance,block_number)
 		SELECT %s, %s, 1 + (hashint8(j) & 2147483647) %% 1000000, 1 FROM generate_series(0, 49999) j`, rbContractOf("0"), rbEOAOf("j")))
 	exec(fmt.Sprintf(`INSERT INTO token_balances_current(token_address,address,balance,block_number)
