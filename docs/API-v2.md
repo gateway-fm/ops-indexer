@@ -113,7 +113,10 @@ ANDed with the remaining filters. A destination interval is half open at
 creation requires a NULL transaction destination and matches its full
 `(hash, block, index)` key. A single transaction hash
 can be combined with these filters, and `transaction_hashes` restricts a
-transaction list or count to a set of at most 4,096 hashes. Exact block selectors and a known indexed
+transaction list or count to a set of at most 4,096 hashes. A transaction
+hash is stored in one block of a consistent dataset; one stored in more fails
+a single `transaction_hash` with `INCONSISTENT_DATA`, and in a
+`transaction_hashes` set resolves to its newest block in the range. Exact block selectors and a known indexed
 parent hash narrow the block scope by intersection before retention checks;
 the parent lookup uses the same read snapshot. Contradictory selectors match
 nothing. An unknown hash does not establish coverage or turn missing history

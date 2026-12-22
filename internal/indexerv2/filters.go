@@ -667,7 +667,9 @@ var (
 // window is planned for its own bounds, so its plan holds only its
 // partitions: a cached plan, chosen without the bounds, reads every
 // partition's block index instead of the hash key. A transaction hash is in
-// at most one retained block.
+// at most one retained block of a consistent dataset; one stored in more
+// (hash keys are per partition) resolves to its newest block in the range,
+// whether the set is probed in one statement or in windows.
 func (v *snapshot) hashBlocks(hashes []string, r *pb.BlockRange, block *uint64) ([]int64, error) {
 	lo, hi := max(v.runFloor, v.history), v.anchor.BlockNumber
 	if r != nil && r.FromBlock != nil {
@@ -690,6 +692,7 @@ func (v *snapshot) hashBlocks(hashes []string, r *pb.BlockRange, block *uint64) 
 			return nil, mapError(v.ctx, e)
 		}
 		defer rows.Close()
+		newest := map[string]int64{}
 		for rows.Next() {
 			var h string
 			var n int64
@@ -699,14 +702,19 @@ func (v *snapshot) hashBlocks(hashes []string, r *pb.BlockRange, block *uint64) 
 			if n < 0 {
 				return nil, dataError()
 			}
-			if uint64(n) >= lo && uint64(n) <= hi && !seen[n] {
-				seen[n] = true
-				blocks = append(blocks, n)
+			if b, ok := newest[h]; uint64(n) >= lo && uint64(n) <= hi && (!ok || n > b) {
+				newest[h] = n
 			}
 		}
 		rows.Close()
 		if e = rows.Err(); e != nil {
 			return nil, mapError(v.ctx, e)
+		}
+		for _, n := range newest {
+			if !seen[n] {
+				seen[n] = true
+				blocks = append(blocks, n)
+			}
 		}
 		return blocks, nil
 	}

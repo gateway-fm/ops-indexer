@@ -272,3 +272,28 @@ func TestMissingTransactionHashReadsNoRows(t *testing.T) {
 		}
 	}
 }
+
+// A transaction hash stored in two blocks, possible only in an inconsistent
+// dataset since hash keys are per partition, resolves to its newest block in
+// the range, whether the set is probed in one statement or in windows.
+func TestHashBlocksResolveADuplicateToItsNewestBlock(t *testing.T) {
+	pool := partitionedPool(t, 100, 600)
+	seedHistory(t, pool, 500, 1_700_000_000)
+	dup, other := fmt.Sprintf("0x%064x", 4096+450), fmt.Sprintf("0x%064x", 4096+30)
+	// A copy of block 450's transaction in block 120, another partition.
+	_, err := pool.Exec(context.Background(), `INSERT INTO transactions(hash,block_number,block_timestamp,tx_index,from_address,to_address,value,gas_used,gas_price,status)
+ VALUES ($1,120,1700000120,1,'0xaaa0000000000000000000000000000000000001','0xbbb0000000000000000000000000000000000002',1,21000,1,1)`, dup)
+	require.NoError(t, err)
+	defer func(w uint64, d int) { hashBlocksWindow, hashBlocksDirect = w, d }(hashBlocksWindow, hashBlocksDirect)
+	u := func(v uint64) *uint64 { return &v }
+	for _, direct := range []int{64, 0} {
+		hashBlocksWindow, hashBlocksDirect = 7, direct
+		v := snapshotOn(t, pool, func(tx pgx.Tx) pgx.Tx { return tx }, 500)
+		got, err := v.hashBlocks([]string{dup, other}, nil, nil)
+		require.NoError(t, err)
+		require.ElementsMatch(t, []int64{450, 30}, got, "direct up to %d", direct)
+		got, err = v.hashBlocks([]string{dup}, &pb.BlockRange{ToBlock: u(200)}, nil)
+		require.NoError(t, err)
+		require.Equal(t, []int64{120}, got, "the newest copy in the range, direct up to %d", direct)
+	}
+}
