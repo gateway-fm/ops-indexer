@@ -199,7 +199,7 @@ const (
 // rows of its whole history; a sparse set, whose rows a page reaches only
 // across most of the history, reads unwindowed (0). small reports a set of at
 // most windowMinRows rows, which reads them all in one statement
-// (query.foldBranches).
+// (query.readFew).
 func (v *snapshot) windowFor(column string, page *pb.PageRequest, sets ...*pb.AddressSet) (window uint64, small bool, err error) {
 	var addresses []string
 	for _, s := range sets {

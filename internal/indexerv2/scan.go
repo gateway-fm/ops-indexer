@@ -41,6 +41,9 @@ type query struct {
 	pinned []int64
 	args   []any
 	retain bool
+	// few marks a filter with few rows (query.readFew): its statement sorts
+	// them all.
+	few bool
 	// none marks a filter no row can match (txMatchesNothing): the scan
 	// answers with no rows and reads none.
 	none       bool
@@ -305,6 +308,13 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 			w = []string{"TRUE"}
 		}
 		order := " ORDER BY " + strings.Join(ordering, ",") + fmt.Sprintf(" LIMIT %d", limit)
+		pick := order
+		if q.few {
+			// Written +0, the first key matches no index, so the rows are read
+			// through the filter's own indexes and sorted.
+			few := append([]string{strings.Replace(ordering[0], d.order[0], d.order[0]+"+0", 1)}, ordering[1:]...)
+			pick = " ORDER BY " + strings.Join(few, ",") + fmt.Sprintf(" LIMIT %d", limit)
+		}
 		if count && d.join != "" {
 			return "SELECT " + d.columns + " FROM " + d.table + " " + d.join + " WHERE " + strings.Join(w, " AND ") + order, a
 		}
@@ -314,7 +324,7 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 		// The page is chosen from the fact table alone and only its rows are
 		// joined to their blocks; each branch is an ordered, limited read of
 		// its own index, and the union keeps a row two branches both match once.
-		source := "SELECT r.* FROM " + d.table + " WHERE " + strings.Join(w, " AND ") + order
+		source := "SELECT r.* FROM " + d.table + " WHERE " + strings.Join(w, " AND ") + pick
 		if len(branches) > 0 {
 			parts := make([]string, len(branches))
 			for i, b := range branches {
@@ -455,6 +465,17 @@ func failureCount() error { return failure(codes.ResourceExhausted, "COUNT_BUDGE
 // set's rows are few: one bitmap read of them all costs less than ordered
 // branches, whose cached plan, estimated for an average set, can walk the
 // feed index past every row looking for a sparse set's.
+// readFew reads a filter whose rows windowFor counted at most windowMinRows
+// (small) in one statement that sorts them all: its branches fold into one
+// OR, and no index is read in block order. Such a read, planned with the
+// filter's estimated rows spread evenly, otherwise scans the block index
+// from the end of the range and filters it, past most of the range for a
+// set whose rows are few.
+func (q *query) readFew() {
+	q.foldBranches()
+	q.few = true
+}
+
 func (q *query) foldBranches() {
 	if len(q.branches) == 0 {
 		return

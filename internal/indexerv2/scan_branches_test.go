@@ -317,3 +317,34 @@ func TestCountJoinsBlocksInsideOneStatement(t *testing.T) {
 	require.NotContains(t, rec.sql[0], "UNION")
 	require.Contains(t, rec.sql[0], "FROM transactions r JOIN blocks b ON b.number=r.block_number WHERE")
 }
+
+// A filter with few rows (windowFor's small) reads them all in one statement
+// and sorts them: its first order key is written +0, so the planner cannot
+// read a block-ordered index past most of the range to find a page of them.
+// The pages are those of the reference read.
+func TestFewRowsSortAllOfThem(t *testing.T) {
+	pool := migratedPool(t)
+	seedBranchChain(t, pool)
+	f := &pb.TransactionFilter{MatchAny: &pb.TransactionMatchAny{From: &pb.AddressSet{Addresses: [][]byte{branchAddr(1), branchAddr(3)}}, To: &pb.AddressSet{Addresses: [][]byte{branchAddr(2)}}}}
+	match := func(m proto.Message) bool { return matchesTx(f, m.(*pb.Transaction)) }
+	ref := query{family: "transactions", match: match}
+	ref.where, ref.args = txSourceWhere(f)
+	got := query{family: "transactions", match: match}
+	got.where, got.branches, got.args = txSourceQuery(f)
+	got.readFew()
+	require.True(t, got.few)
+	require.Nil(t, got.branches)
+	for _, order := range []pb.Order{pb.Order_ORDER_DESCENDING, pb.Order_ORDER_ASCENDING} {
+		want := pageAll(t, pool, ref, 100, order)
+		require.NotEmpty(t, want)
+		for _, size := range []int32{1, 7, 100} {
+			require.Equal(t, want, pageAll(t, pool, got, size, order), "order %v, page size %d", order, size)
+		}
+	}
+	rec := &statementTx{}
+	v := snapshotOn(t, pool, func(tx pgx.Tx) pgx.Tx { rec.Tx = tx; return rec }, 300)
+	got.page = &pb.PageRequest{PageSize: 10}
+	_, _, err := v.scan(got, false)
+	require.NoError(t, err)
+	require.Contains(t, rec.sql[0], "ORDER BY r.block_number+0 DESC,r.tx_index DESC")
+}

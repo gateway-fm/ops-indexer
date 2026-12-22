@@ -66,7 +66,7 @@ func (s *Service) ListTransactions(ctx context.Context, r *pb.ListTransactionsRe
 		return nil, e
 	}
 	if small {
-		q.foldBranches()
+		q.readFew()
 	}
 	rows, p, e := v.scan(q, false)
 	if e != nil {
@@ -131,7 +131,7 @@ func (s *Service) ListTokenTransfers(ctx context.Context, r *pb.ListTokenTransfe
 		return nil, e
 	}
 	if small {
-		q.foldBranches()
+		q.readFew()
 	}
 	rows, p, e := v.scan(q, false)
 	if e != nil {
@@ -166,7 +166,7 @@ func (s *Service) ListInternalTransactions(ctx context.Context, r *pb.ListIntern
 		return nil, e
 	}
 	if small {
-		q.foldBranches()
+		q.readFew()
 	}
 	rows, p, e := v.scan(q, false)
 	if e != nil {
