@@ -261,19 +261,20 @@ func txSourceQuery(f *pb.TransactionFilter) (string, []string, []any) {
 	return txSourceQueryIn(f, nil)
 }
 
-// txHashes returns every transaction hash a filter names, in the stored form.
+// txHashes returns the transaction hashes every row must match (transaction_hash
+// and transaction_hashes), in the stored form. match_any's hashes are one
+// alternative among others and pin nothing.
 func txHashes(f *pb.TransactionFilter) []string {
 	var out []string
 	if h := f.GetTransactionHash(); h != nil {
 		out = append(out, hexString(h))
 	}
-	out = append(out, hashTexts(f.GetTransactionHashes())...)
-	return append(out, hashTexts(f.GetMatchAny().GetTransactionHashes())...)
+	return append(out, hashTexts(f.GetTransactionHashes())...)
 }
 
-// txSource is txSourceQuery with the filter's transaction hashes resolved to
-// their blocks first (hashBlocks): a hash predicate then reads only those
-// blocks' partitions instead of every partition's hash key.
+// txSource is txSourceQuery with the hashes every row must match resolved to
+// their blocks first (hashBlocks): the scan then reads only those blocks
+// (query.pinned) instead of every partition's hash key.
 func (v *snapshot) txSource(f *pb.TransactionFilter) (query, error) {
 	q := query{}
 	hashes := txHashes(f)
@@ -286,12 +287,9 @@ func (v *snapshot) txSource(f *pb.TransactionFilter) (query, error) {
 		return q, e
 	}
 	q.where, q.branches, q.args = txSourceQueryIn(f, blocks)
-	// Only a filter that every row must match by hash is pinned to the blocks.
-	if f.GetTransactionHash() != nil || f.GetTransactionHashes() != nil {
-		q.pinned = blocks
-		if len(blocks) == 0 {
-			q.pinned = []int64{}
-		}
+	q.pinned = blocks
+	if len(blocks) == 0 {
+		q.pinned = []int64{}
 	}
 	return q, nil
 }
@@ -331,7 +329,7 @@ func txSourceQueryIn(f *pb.TransactionFilter, blocks []int64) (string, []string,
 			alternatives = append(alternatives, w.scanAddresses("r.to_address", set))
 		}
 		if set := m.GetTransactionHashes(); len(set.GetHashes()) > 0 {
-			alternatives = append(alternatives, inBlocks("r.hash=ANY("+w.add(hashTexts(set))+"::text[])"))
+			alternatives = append(alternatives, "r.hash=ANY("+w.add(hashTexts(set))+"::text[])")
 		}
 		if len(alternatives) == 0 {
 			w.conditions = append(w.conditions, "FALSE")
