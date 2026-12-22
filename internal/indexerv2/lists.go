@@ -56,7 +56,11 @@ func (s *Service) ListTransactions(ctx context.Context, r *pb.ListTransactionsRe
 	defer v.close()
 	q := query{family: "transactions", page: r.Page, blocks: r.GetFilter().GetBlockRange(), times: r.GetFilter().GetTimeRange(), consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}
 	q.match = func(m proto.Message) bool { return matchesTx(r.Filter, m.(*pb.Transaction)) }
-	q.where, q.branches, q.args = txSourceQuery(r.GetFilter())
+	source, e := v.txSource(r.GetFilter())
+	if e != nil {
+		return nil, e
+	}
+	q.where, q.branches, q.args, q.pinned = source.where, source.branches, source.args, source.pinned
 	q.window = addressSets(r.GetFilter().GetAnyParty(), r.GetFilter().GetFrom(), r.GetFilter().GetTo(), r.GetFilter().GetMatchAny().GetFrom(), r.GetFilter().GetMatchAny().GetTo())
 	rows, p, e := v.scan(q, false)
 	if e != nil {
@@ -85,7 +89,7 @@ func (s *Service) ListLogs(ctx context.Context, r *pb.ListLogsRequest) (*pb.List
 	defer v.close()
 	q := query{family: "logs", page: r.Page, blocks: r.GetFilter().GetBlockRange(), times: nil, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}
 	q.match = func(m proto.Message) bool { return matchesLog(r.Filter, m.(*pb.Log)) }
-	if q.where, q.args, e = v.logSource(r.GetFilter()); e != nil {
+	if q.where, q.args, q.pinned, e = v.logQuery(r.GetFilter()); e != nil {
 		return nil, e
 	}
 	rows, p, e := v.scan(q, false)

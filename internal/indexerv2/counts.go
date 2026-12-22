@@ -95,7 +95,7 @@ func (s *Service) CountLogs(ctx context.Context, r *pb.CountLogsRequest) (*pb.Co
 	}
 	q := query{family: "logs", blocks: r.GetFilter().GetBlockRange(), match: func(m proto.Message) bool { return matchesLog(r.Filter, m.(*pb.Log)) }}
 	return s.count(ctx, r, r.Read, q, func(v *snapshot, q *query) (e error) {
-		q.where, q.args, e = v.logSource(r.GetFilter())
+		q.where, q.args, q.pinned, e = v.logQuery(r.GetFilter())
 		return e
 	})
 }

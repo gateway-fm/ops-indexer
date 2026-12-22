@@ -3,6 +3,7 @@ package indexerv2
 import (
 	"bytes"
 	"fmt"
+	"github.com/jackc/pgx/v5"
 	"math"
 	"strings"
 
@@ -220,13 +221,60 @@ func (w *sqlArgs) or(branches *[]string, alternatives ...string) {
 // the same predicates, with the first OR group (any_party, else match_any)
 // as the scan's branches and a single address compared with =.
 func txSourceQuery(f *pb.TransactionFilter) (string, []string, []any) {
+	return txSourceQueryIn(f, nil)
+}
+
+// txHashes returns every transaction hash a filter names, in the stored form.
+func txHashes(f *pb.TransactionFilter) []string {
+	var out []string
+	if h := f.GetTransactionHash(); h != nil {
+		out = append(out, hexString(h))
+	}
+	out = append(out, hashTexts(f.GetTransactionHashes())...)
+	return append(out, hashTexts(f.GetMatchAny().GetTransactionHashes())...)
+}
+
+// txSource is txSourceQuery with the filter's transaction hashes resolved to
+// their blocks first (hashBlocks): a hash predicate then reads only those
+// blocks' partitions instead of every partition's hash key.
+func (v *snapshot) txSource(f *pb.TransactionFilter) (query, error) {
+	q := query{}
+	hashes := txHashes(f)
+	if len(hashes) == 0 {
+		q.where, q.branches, q.args = txSourceQueryIn(f, nil)
+		return q, nil
+	}
+	blocks, e := v.hashBlocks(hashes, f.GetBlockRange(), nil)
+	if e != nil {
+		return q, e
+	}
+	q.where, q.branches, q.args = txSourceQueryIn(f, blocks)
+	// Only a filter that every row must match by hash is pinned to the blocks.
+	if f.GetTransactionHash() != nil || f.GetTransactionHashes() != nil {
+		q.pinned = blocks
+		if len(blocks) == 0 {
+			q.pinned = []int64{}
+		}
+	}
+	return q, nil
+}
+
+// txSourceQueryIn is txSourceQuery with each hash predicate limited to blocks
+// when blocks is not nil.
+func txSourceQueryIn(f *pb.TransactionFilter, blocks []int64) (string, []string, []any) {
 	w := &sqlArgs{}
 	var branches []string
+	inBlocks := func(predicate string) string {
+		if blocks == nil {
+			return predicate
+		}
+		return "(" + predicate + " AND r.block_number=ANY(" + w.add(blocks) + "::bigint[]))"
+	}
 	if h := f.GetTransactionHash(); h != nil {
-		w.conditions = append(w.conditions, "r.hash="+w.add(hexString(h)))
+		w.conditions = append(w.conditions, inBlocks("r.hash="+w.add(hexString(h))))
 	}
 	if s := f.GetTransactionHashes(); s != nil {
-		w.conditions = append(w.conditions, "r.hash=ANY("+w.add(hashTexts(s))+"::text[])")
+		w.conditions = append(w.conditions, inBlocks("r.hash=ANY("+w.add(hashTexts(s))+"::text[])"))
 	}
 	if s := f.GetAnyParty(); s != nil {
 		w.or(&branches, w.scanAddresses("r.from_address", s), w.scanAddresses("r.to_address", s), "r.to_address IS NULL")
@@ -246,7 +294,7 @@ func txSourceQuery(f *pb.TransactionFilter) (string, []string, []any) {
 			alternatives = append(alternatives, w.scanAddresses("r.to_address", set))
 		}
 		if set := m.GetTransactionHashes(); len(set.GetHashes()) > 0 {
-			alternatives = append(alternatives, "r.hash=ANY("+w.add(hashTexts(set))+"::text[])")
+			alternatives = append(alternatives, inBlocks("r.hash=ANY("+w.add(hashTexts(set))+"::text[])"))
 		}
 		if len(alternatives) == 0 {
 			w.conditions = append(w.conditions, "FALSE")
@@ -532,32 +580,46 @@ func containsFold(s, q string) bool { return strings.Contains(strings.ToLower(s)
 // those blocks instead of walking the retained history. A hash with no
 // retained transaction contributes no block, so it matches no log.
 func (v *snapshot) logSource(f *pb.LogFilter) (string, []any, error) {
+	where, args, _, e := v.logQuery(f)
+	return where, args, e
+}
+
+// logQuery is logSource that also returns the resolved blocks (nil without a
+// transaction-hash set), for query.pinned.
+func (v *snapshot) logQuery(f *pb.LogFilter) (string, []any, []int64, error) {
 	s := f.GetTransactionHashes()
 	if s == nil {
 		where, args := logSourceWhere(f, nil)
-		return where, args, nil
+		return where, args, nil, nil
 	}
 	blocks := []int64{}
 	if len(s.Hashes) > 0 {
 		var e error
 		if blocks, e = v.hashBlocks(hashTexts(s), f.GetBlockRange(), f.BlockNumber); e != nil {
-			return "", nil, e
+			return "", nil, nil, e
 		}
 	}
 	where, args := logSourceWhere(f, blocks)
-	return where, args, nil
+	return where, args, blocks, nil
 }
 
-// hashBlocksWindow is the first block window hashBlocks probes below the anchor.
-var hashBlocksWindow uint64 = 1 << 16
+// hashBlocksWindow is the first block window hashBlocks probes below the
+// anchor; up to hashBlocksDirect hashes are probed in one statement instead.
+var (
+	hashBlocksWindow uint64 = 1 << 16
+	hashBlocksDirect        = 64
+)
 
 // hashBlocks returns the retained blocks holding the given transactions,
 // within the filter's block range or block when it has one. A hash key is per
 // partition, so every hash probes every partition the read reaches. The read
 // therefore goes newest first, in block windows that double, and a hash
 // leaves the set once found: a set of recent transactions resolves in the
-// newest partitions, and only a hash not yet found reaches older ones. A
-// transaction hash is in at most one retained block.
+// newest partitions, and only a hash not yet found reaches older ones. Each
+// window is planned for its own bounds, so its plan holds only its
+// partitions: a cached plan, chosen without the bounds, reads every
+// partition's block index instead of the hash key. A transaction hash is in
+// at most one retained block.
 func (v *snapshot) hashBlocks(hashes []string, r *pb.BlockRange, block *uint64) ([]int64, error) {
 	lo, hi := max(v.runFloor, v.history), v.anchor.BlockNumber
 	if r != nil && r.FromBlock != nil {
@@ -571,6 +633,35 @@ func (v *snapshot) hashBlocks(hashes []string, r *pb.BlockRange, block *uint64) 
 	}
 	blocks := []int64{}
 	seen := map[int64]bool{}
+	if len(hashes) <= hashBlocksDirect {
+		// A few hashes: one statement over every partition's hash key, with
+		// no block bounds, so its cached plan reads the hash keys; the bounds
+		// apply to the rows it returns.
+		rows, e := v.tx.Query(v.ctx, `SELECT hash, block_number FROM transactions WHERE hash=ANY($1::text[])`, hashes)
+		if e != nil {
+			return nil, mapError(v.ctx, e)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var h string
+			var n int64
+			if e = rows.Scan(&h, &n); e != nil {
+				return nil, mapError(v.ctx, e)
+			}
+			if n < 0 {
+				return nil, dataError()
+			}
+			if uint64(n) >= lo && uint64(n) <= hi && !seen[n] {
+				seen[n] = true
+				blocks = append(blocks, n)
+			}
+		}
+		rows.Close()
+		if e = rows.Err(); e != nil {
+			return nil, mapError(v.ctx, e)
+		}
+		return blocks, nil
+	}
 	remaining := hashes
 	for width, top := hashBlocksWindow, hi; len(remaining) > 0 && lo <= top; width *= 2 {
 		bottom := lo
@@ -578,7 +669,7 @@ func (v *snapshot) hashBlocks(hashes []string, r *pb.BlockRange, block *uint64) 
 			bottom = top - width + 1
 		}
 		rows, e := v.tx.Query(v.ctx, `SELECT hash, block_number FROM transactions WHERE hash=ANY($1::text[]) AND block_number BETWEEN $2 AND $3`,
-			remaining, int64(bottom), int64(top))
+			pgx.QueryExecModeSimpleProtocol, remaining, int64(bottom), int64(top))
 		if e != nil {
 			return nil, mapError(v.ctx, e)
 		}

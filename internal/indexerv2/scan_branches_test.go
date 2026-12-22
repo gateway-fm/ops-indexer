@@ -148,7 +148,10 @@ func TestScanBranchesReturnTheSamePages(t *testing.T) {
 
 func assertSamePages(t *testing.T, pool *pgxpool.Pool, ref, got query) {
 	t.Helper()
+	defer func(w uint64) { scanWindowBlocks = w }(scanWindowBlocks)
 	for _, order := range []pb.Order{pb.Order_ORDER_DESCENDING, pb.Order_ORDER_ASCENDING} {
+		// The reference reads the whole range in one window.
+		scanWindowBlocks = 1 << 20
 		want := pageAll(t, pool, ref, 100, order)
 		require.NotEmpty(t, want, "the reference matched nothing")
 		seen := map[string]bool{}
@@ -156,11 +159,10 @@ func assertSamePages(t *testing.T, pool *pgxpool.Pool, ref, got query) {
 			require.False(t, seen[k], "reference repeats %s", k)
 			seen[k] = true
 		}
-		// Windowed too, in windows of 1 and 7 blocks that double, so pages
-		// start, continue and end inside and across windows.
-		defer func(w uint64) { scanWindowBlocks = w }(scanWindowBlocks)
-		for _, window := range []uint64{0, 1, 7} {
-			got.window, scanWindowBlocks = window > 0, max(window, 1)
+		// In one window, and in windows of 1 and 7 blocks that double, so
+		// pages start, continue and end inside and across windows.
+		for _, window := range []uint64{1 << 20, 1, 7} {
+			got.window, scanWindowBlocks = true, window
 			for _, size := range []int32{1, 7, 100} {
 				require.Equal(t, want, pageAll(t, pool, got, size, order), "order %v, page size %d, window %d", order, size, window)
 			}
@@ -186,7 +188,7 @@ func repeat0(n int) string { return strings.Repeat("0", n) }
 func TestHashBlocksMatchesOneStatement(t *testing.T) {
 	pool := migratedPool(t)
 	seedBranchChain(t, pool)
-	defer func(w uint64) { hashBlocksWindow = w }(hashBlocksWindow)
+	defer func(w uint64, d int) { hashBlocksWindow, hashBlocksDirect = w, d }(hashBlocksWindow, hashBlocksDirect)
 	ctx := context.Background()
 	var hashes []string
 	for _, i := range []int{3, 4, 30, 31, 300, 451, 600, 899, 902} {
@@ -205,8 +207,12 @@ func TestHashBlocksMatchesOneStatement(t *testing.T) {
 		{"one block", nil, u(100)},
 		{"empty range", &pb.BlockRange{FromBlock: u(400)}, nil},
 	}
-	for _, window := range []uint64{1, 7, 1 << 16} {
-		hashBlocksWindow = window
+	// Window 0 is the direct statement for a small set.
+	for _, window := range []uint64{0, 1, 7, 1 << 16} {
+		hashBlocksWindow, hashBlocksDirect = max(window, 1), 0
+		if window == 0 {
+			hashBlocksDirect = 64
+		}
 		for _, c := range cases {
 			tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 			require.NoError(t, err)

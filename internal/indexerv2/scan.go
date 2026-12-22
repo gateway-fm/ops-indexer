@@ -28,6 +28,11 @@ type query struct {
 	// window marks a filter whose rows no index returns in block order (an
 	// address set of more than one address); a page then reads block windows.
 	window bool
+	// pinned, when not nil, is the complete set of blocks the rows can be in
+	// (a transaction-hash filter resolved by hashBlocks): the scan's block
+	// bounds shrink to their range, which prunes every other partition, and
+	// it reads unwindowed.
+	pinned []int64
 	args   []any
 	retain bool
 	// countBudget makes a retained count fail like an unretained one: over
@@ -141,6 +146,18 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 		p.EndedAt = pb.EndedAt_ENDED_AT_END_OF_RANGE
 		return nil, p, nil
 	}
+	if q.pinned != nil {
+		if len(q.pinned) == 0 {
+			return nil, p, nil
+		}
+		lo, hi := q.pinned[0], q.pinned[0]
+		for _, n := range q.pinned {
+			lo, hi = min(lo, n), max(hi, n)
+		}
+		if lo >= 0 {
+			from, to = max(from, uint64(lo)), min(to, uint64(hi))
+		}
+	}
 	if from > to {
 		return nil, p, nil
 	}
@@ -192,7 +209,7 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 	// ascending), widening it until the page fills or the range ends. A page of
 	// a busy set then sorts the rows of its recent blocks, not of the whole
 	// history.
-	windowed := q.window && !count && historical && d.order[0] == "r.block_number"
+	windowed := q.window && !count && historical && q.pinned == nil && q.searchKind == 0 && d.order[0] == "r.block_number"
 	edge, width := to, scanWindowBlocks
 	if asc {
 		edge = from
@@ -267,7 +284,29 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 			}
 			source = strings.Join(parts, " UNION ")
 		}
-		return "SELECT " + d.columns + " FROM (" + source + ") r " + d.join + order, a
+		join := d.join
+		if join != "" && windowed {
+			// The same block bounds on the joined blocks, so a window prunes
+			// the partitions of blocks too.
+			lo, hi := from, to
+			if asc {
+				hi = edge
+			} else {
+				lo = edge
+			}
+			if kv != nil {
+				if n, ok := kv[0].(int64); ok && n >= 0 {
+					if asc {
+						lo = max(lo, uint64(n))
+					} else {
+						hi = min(hi, uint64(n))
+					}
+				}
+			}
+			a = append(a, int64(lo), int64(hi))
+			join += fmt.Sprintf(" AND b.number BETWEEN $%d AND $%d", len(a)-1, len(a))
+		}
+		return "SELECT " + d.columns + " FROM (" + source + ") r " + join + order, a
 	}
 	size := q.page.GetPageSize()
 	if size == 0 {
@@ -398,3 +437,12 @@ const (
 )
 
 func failureCount() error { return failure(codes.ResourceExhausted, "COUNT_BUDGET_EXCEEDED") }
+
+// pinned returns blocks as a query.pinned value: never nil, so an empty set
+// still pins the scan to no block.
+func pinned(blocks []int64) []int64 {
+	if blocks == nil {
+		return []int64{}
+	}
+	return blocks
+}
