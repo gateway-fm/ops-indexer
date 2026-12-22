@@ -303,8 +303,9 @@ PostgreSQL paging contract; no replacement paging service supplies their data.
 | Daily statistics range | 3,660 days |
 | Gas price sample | 10,000 transactions |
 
-Hash, address and token filters on transactions and token transfers run in the
-SQL query, so the scanned-row budget counts rows that already match them. A
+Hash, address and token filters on transactions, token transfers and internal
+calls run in the SQL query, so the scanned-row budget counts rows that already
+match them. A
 transaction `any_party` filter also passes contract creations to the exact
 created-contract check, because that address is resolved per row.
 

@@ -608,4 +608,25 @@ func TestV2Superset(t *testing.T) {
 		}
 	})
 
+	// Internal calls filter any_party in SQL: a page holds the address's calls
+	// however far apart they are, and an empty set ends the range at once.
+	t.Run("internal_any_party_in_sql", func(t *testing.T) {
+		ctx := reset(t)
+		// The sparse address's two calls are in block 1, below more calls of
+		// others than a scan's budget.
+		exec(ctx, t, `INSERT INTO internal_transactions(tx_hash,block_number,trace_address,from_address,to_address,value,timestamp)
+ SELECT $1,5,i::text,'0xccc0000000000000000000000000000000000003','0xddd0000000000000000000000000000000000004',0,1700000005 FROM generate_series(1,$2) i`,
+			"0x"+hex.EncodeToString(v2TxHash(5)), v2svc.MaxRows+1)
+		exec(ctx, t, `INSERT INTO internal_transactions(tx_hash,block_number,trace_address,from_address,to_address,value,timestamp) VALUES
+ ($1,1,'0','0xeee0000000000000000000000000000000000005','0xddd0000000000000000000000000000000000004',0,1700000001),
+ ($1,1,'1','0xddd0000000000000000000000000000000000004','0xeee0000000000000000000000000000000000005',0,1700000001)`, "0x"+hex.EncodeToString(v2TxHash(1)))
+		p, e := client.ListInternalTransactions(ctx, &indexerv2.ListInternalTransactionsRequest{Filter: &indexerv2.InternalFilter{AnyParty: &indexerv2.AddressSet{Addresses: [][]byte{v2Address("eee0000000000000000000000000000000000005")}}}})
+		if e != nil || len(p.GetInternalTransactions()) != 2 || p.GetPage().GetEndedAt() != indexerv2.EndedAt_ENDED_AT_END_OF_RANGE {
+			t.Fatalf("sparse any_party: %d calls, page %v err=%v, want both calls and END_OF_RANGE", len(p.GetInternalTransactions()), p.GetPage(), e)
+		}
+		p, e = client.ListInternalTransactions(ctx, &indexerv2.ListInternalTransactionsRequest{Filter: &indexerv2.InternalFilter{AnyParty: &indexerv2.AddressSet{}}})
+		if e != nil || len(p.GetInternalTransactions()) != 0 || p.GetPage().GetNextStartAfter() != nil || p.GetPage().GetEndedAt() != indexerv2.EndedAt_ENDED_AT_END_OF_RANGE {
+			t.Fatalf("empty any_party: page %v err=%v, want no calls and END_OF_RANGE", p.GetPage(), e)
+		}
+	})
 }
