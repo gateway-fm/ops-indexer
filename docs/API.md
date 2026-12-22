@@ -24,6 +24,34 @@ The indexer does not do tenant-aware access control, rate limiting, or audit log
 - Breaking changes go to `chain_indexer.v2`. The indexer may serve both versions in parallel for a deprecation window; see the release notes of the first v2 release for the cut-off.
 - CI enforces non-breaking changes via `buf breaking --against '.git#branch=main'`.
 
+### Moving from V1 to V2
+
+Every V1 read has a V2 equivalent ([API-v2.md](API-v2.md)). V2 takes typed bytes instead of hex strings, pages by key only (no offsets or numbered pages), and answers an exact result or a typed error.
+
+| V1 RPC | V2 equivalent |
+|---|---|
+| `GetBlock`, `ListBlocks` | `GetBlock`, `ListBlocks` |
+| `GetLatestBlockNumber`, `GetSyncStatus` | `GetChainView` (`safe_head`, `latest_indexed`, `lowest_indexed`, `last_finalized`, `last_verified`, `is_syncing`, `backfill_complete`, `pruned_through_timestamp`) |
+| `BatchGetBlockTransactionCounts` | `Block.transaction_count` from `ListBlocks` over the block range or `GetBlock`; `CountTransactions` with a block range for a filtered count |
+| `GetTransaction` | `GetTransaction` |
+| `ListTransactions`, `ListTransactionsPaginated` | `ListTransactions`; totals from `CountTransactions` with the same filter |
+| `BatchGetAddressTransactionCounts`, `GetAddress`, `ListAddresses` | `ListAddresses` with an address set (`Address.transaction_count` and the other counters) |
+| `ListLogs` | `ListLogs`, `CountLogs` |
+| `GetToken`, `ListTokens` | `ListTokens` (an address set for one token) |
+| `GetContract` | `ListContracts` with a one-address set |
+| `ListTokenTransfers`, `ListAllTokenTransfers` | `ListTokenTransfers` (no filter for the whole feed), `CountTokenTransfers` |
+| `ListTokenHolders` | `ListHolders` |
+| `ListTokenInventory` | `ListTokenInventory` |
+| `ListTokenBalances`, `BatchGetTokenBalances` | `ListBalances` |
+| `ListInternalTransactions` | `ListInternalTransactions` |
+| `GetChainStats` | `GetChainStats` |
+| `GetTransactionHistory` | `GetTransactionHistory` with an explicit time range, optionally filtered; `GetDailyStats` for the ingest-maintained day rows |
+| `GetGasPrices` | `GetGasPrices` (stored percentile values, not interpolated) |
+| `GetDailyStats` | `GetDailyStats` |
+| `Search` | `Search` |
+| `GetOPDeposit` | `GetOPDeposit` by L2 transaction hash; `ListOPDeposits` with `l1_transaction_hash` by L1 hash (one L1 transaction can carry several deposits) |
+| `ListOPDeposits` | `ListOPDeposits` (`by_from` → `l1_origins`) |
+
 ## Pagination
 
 Two modes.

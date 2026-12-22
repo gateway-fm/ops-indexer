@@ -75,6 +75,8 @@ descending. All supported orders include their unique tie-breaker.
 | Holders | numeric balance, address | CURRENT |
 | Counterparties | address | CURRENT, atomic exact set |
 | Search | kind, block, identity | CURRENT for mixed kinds |
+| OP deposits | L1 block, L2 transaction hash | CURRENT |
+| NFT inventory | token address, numeric token id | CURRENT |
 
 Search visits kinds in the search key's total order and applies the typed
 position in each family's SQL seek. It returns a scan-position continuation at
@@ -137,6 +139,18 @@ existing 4,096-entry limit. An empty `match_any` matches nothing. The block
 range and all other filters apply to the whole union, and a transaction that
 matches several alternatives contributes once to the count.
 
+A log filter can restrict `ListLogs` and `CountLogs` to a set of transaction
+hashes (`transaction_hashes`) and to logs whose `topic1`, `topic2` or `topic3`
+is in a set (`any_indexed_topic`): an address passed as an indexed event
+argument, left-padded to 32 bytes. Each set holds at most 4,096 entries, and
+they combine with the other log filters by AND. Logs carry no transaction-hash
+index by default, so the hashes are first resolved, in the same snapshot, to
+the retained blocks holding those transactions, and the log read seeks only
+those blocks. A hash without a retained transaction matches no log.
+`topic1`–`topic3` are not indexed either: `any_indexed_topic` is accepted only
+with `transaction_hashes`, `transaction_hash`, `block_number` or a
+`block_range` of at most 1,000 blocks, and is otherwise `INVALID_FILTER`.
+
 ## Points and batch children
 
 `GetBlock` and `GetTransaction` explicitly return `SOURCE_INDEXER` or
@@ -153,6 +167,65 @@ both selected parent hashes and their block numbers; they do not depend on an
 optional global transaction-hash index. Child rows are not
 silently truncated. Consumers can recover from a child cap using parent-only
 `GetTransaction` and separately paged child methods.
+
+## Statistics, history and catalogs
+
+`GetTransactionHistory` returns transaction counts per UTC bucket: HOUR and
+DAY align to multiples of their width since the epoch, WEEK to Monday 00:00
+UTC (so a WEEK window starts at 345,600, 1970-01-05, or later). The request
+names a time range with both ends; the filter is an ordinary
+`TransactionFilter` without its own block or time range. Buckets run from the
+one containing the start to the one containing the end or the anchor's
+timestamp, whichever is earlier, at most 1,000 after that clipping, and empty
+buckets are zero.
+
+Unfiltered DAY and WEEK buckets come from the stored daily statistics, the
+rows `GetDailyStats` returns: whole UTC days, CURRENT, available for pruned
+days too, and a fixed number of rows per bucket whatever the chain's size.
+The newest day is still growing.
+
+Every other history read is an exact SNAPSHOT count. Block timestamps never
+decrease, so the window maps to one contiguous block range, and the
+exact-aggregate rules apply to it: a window that may include pruned blocks is
+`HISTORY_PRUNED`, one that may include blocks below the index run is
+`INDEXER_BEHIND`, never a clipped count. On a pruning deployment a window
+starts strictly after `GetChainView.pruned_through_timestamp`. When indexing
+began above the retention floor, it starts strictly after the timestamp of
+block `PageInfo.run_floor_block`, which `GetBlock` returns. The first and last
+buckets count only the part inside the range. An unfiltered HOUR window sums
+the indexed blocks' `transaction_count` and examines at most 250,000 blocks.
+Sender, recipient, hash and `match_any` filters count in SQL and examine at
+most 250,000 matching transactions. `any_party`, `destinations` and
+`transaction_types` take the row scan with its 20,000-row budget. Past its
+budget, or past the statement timeout, a history count fails with
+`COUNT_BUDGET_EXCEEDED`; narrow the window, or chart days without a filter.
+
+`GetChainStats` returns the ingest-maintained totals of blocks, transactions,
+addresses and tokens. They include pruned history and are CURRENT. The
+average block time is taken over the newest 100 retained blocks at the
+anchor. `stats_complete` is false while a stats backfill is still counting
+history below the index run.
+
+`GetDailyStats` returns the stored daily rows between two inclusive UTC dates
+(`YYYY-MM-DD`, at most 3,660 days). They are CURRENT, survive pruning, and the
+current day is still growing.
+
+`GetGasPrices` takes the 25th, 50th and 75th percentile of the non-zero gas
+prices among the newest `sample_size` retained transactions at the anchor
+(default and maximum 10,000). The sample is taken first and zero prices are
+dropped after, so a chain of mostly free transactions still reads at most
+`sample_size` rows. The values are stored prices (`percentile_disc`), not
+interpolations. `base_fee_per_gas` is the anchor block's.
+
+`GetOPDeposit` reads one OP Stack deposit by its L2 transaction hash.
+`ListOPDeposits` pages deposits by L1 block and L2 hash and filters by L1
+origin, L1 block range and L1 transaction hash; one L1 transaction can carry
+several deposits. `ListTokenInventory` pages one token's NFT ids in numeric
+order with their current owners, optionally one id; burned ids, owned by the
+zero address, are not listed. These tables are CURRENT
+and not history-partitioned: a deposit remains readable after its L2
+transaction is pruned. On a chain without the OP Stack the deposit reads are
+empty.
 
 ## Admission and response ownership
 
@@ -213,6 +286,11 @@ PostgreSQL paging contract; no replacement paging service supplies their data.
 | Batch parents | 256 |
 | Each child family per parent | 20,000, also subject to global rows/bytes |
 | Exact counterparties | 4,096 |
+| History buckets | 1,000 |
+| History rows examined (unfiltered HOUR blocks, SQL-filtered transactions) | 250,000 |
+| `any_indexed_topic` block range without a transaction selector | 1,000 blocks |
+| Daily statistics range | 3,660 days |
+| Gas price sample | 10,000 transactions |
 
 Hash, address and token filters on transactions and token transfers run in the
 SQL query, so the scanned-row budget counts rows that already match them. A
@@ -294,10 +372,13 @@ transactions.
 
 ## Validation
 
-`internal/grpcserver/v2_contract_test.go` exercises the production gRPC server
-against a real migrated PostgreSQL container. It covers typed paging,
+`internal/grpcserver/v2_contract_test.go` and
+`internal/grpcserver/v2_superset_contract_test.go` exercise the production gRPC
+server against a real migrated PostgreSQL container. They cover typed paging,
 same-block ties, partial-batch resume, snapshot exclusion, physical gaps, epoch
 and anchor changes, prune precedence, empty sets, explicit filtering, exact
-intervals/counts, input ordering, null facts and batch cap recovery. No fake
+intervals/counts, input ordering, null facts, batch cap recovery, history
+buckets at the prune and index floors, and the statistics, deposit and
+inventory reads. No fake
 paging service stands in for the Indexer. Buf lint and PACKAGE-level breaking
 checks cover the protocol alongside those behavioral tests.
