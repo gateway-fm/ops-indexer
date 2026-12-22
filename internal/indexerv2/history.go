@@ -213,6 +213,9 @@ func (v *snapshot) dailyHistory(from, to, width, offset uint64) (map[uint64]uint
 // filter SQL cannot decide exactly takes the row scan, with its own budget.
 func (v *snapshot) countHistory(f *pb.TransactionFilter, first, last, from, to, width, offset uint64, budget int) (map[uint64]uint64, error) {
 	counts := map[uint64]uint64{}
+	if txMatchesNothing(f) {
+		return counts, nil
+	}
 	if f != nil && !historySQLExact(f) {
 		windowed := proto.Clone(f).(*pb.TransactionFilter)
 		windowed.TimeRange = &pb.TimeRange{FromTimestamp: &from, ToTimestamp: &to}

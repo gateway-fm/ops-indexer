@@ -28,7 +28,7 @@ func (s *Service) BatchFirstActivity(ctx context.Context, r *pb.BatchFirstActivi
 		return nil, e
 	}
 	defer v.close()
-	q := query{aggregate: true, family: "transactions", page: &pb.PageRequest{Order: pb.Order_ORDER_ASCENDING}, blocks: r.GetFilter().GetBlockRange(), times: r.GetFilter().GetTimeRange(), retain: true, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT, match: func(m proto.Message) bool {
+	q := query{aggregate: true, family: "transactions", page: &pb.PageRequest{Order: pb.Order_ORDER_ASCENDING}, blocks: r.GetFilter().GetBlockRange(), times: r.GetFilter().GetTimeRange(), retain: true, none: txMatchesNothing(r.Filter), consistency: pb.Consistency_CONSISTENCY_SNAPSHOT, match: func(m proto.Message) bool {
 		t := m.(*pb.Transaction)
 		return addressMatch(r.Targets, t.From, t.To) && matchesTx(r.Filter, t)
 	}}

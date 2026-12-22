@@ -15,6 +15,7 @@ import (
 	"time"
 
 	indexerv2 "github.com/gateway-fm/chain-indexer/gen/go/chain_indexer/v2"
+	v2svc "github.com/gateway-fm/chain-indexer/internal/indexerv2"
 	"github.com/gateway-fm/chain-indexer/internal/nodelookup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -560,6 +561,35 @@ func TestV2Superset(t *testing.T) {
 		p, e := client.ListTokenTransfers(ctx, &indexerv2.ListTokenTransfersRequest{})
 		if e != nil || len(p.GetTransfers()) != 2 {
 			t.Fatalf("all transfers: %v err=%v", p, e)
+		}
+	})
+
+	// An empty transaction_types, destinations or any_party set matches no
+	// transaction: the read answers with nothing instead of scanning rows (for
+	// any_party, every contract creation) to its budget.
+	t.Run("transaction_filters_that_match_nothing", func(t *testing.T) {
+		ctx := reset(t)
+		// More contract creations than a scan's budget, all in block 5.
+		exec(ctx, t, `INSERT INTO transactions (hash,block_number,block_timestamp,tx_index,from_address,to_address,value,gas_used,gas_price,nonce,tx_type,input_data,status)
+ SELECT '0x'||lpad(to_hex(1048576+i),64,'0'),5,1700000005,i,'0xaaa0000000000000000000000000000000000001',NULL,1,21000,1,0,0,'0x',1 FROM generate_series(1,$1) i`, v2svc.MaxRows+1)
+		window := &indexerv2.TimeRange{FromTimestamp: ptrV2(uint64(historyBase)), ToTimestamp: ptrV2(uint64(1_700_000_100))}
+		for name, f := range map[string]*indexerv2.TransactionFilter{
+			"empty transaction_types": {TransactionTypes: &indexerv2.TransactionTypeSet{}},
+			"empty destinations":      {Destinations: &indexerv2.DestinationPredicates{}},
+			"empty any_party":         {AnyParty: &indexerv2.AddressSet{}},
+		} {
+			p, e := client.ListTransactions(ctx, &indexerv2.ListTransactionsRequest{Filter: f})
+			if e != nil || len(p.GetTransactions()) != 0 || p.GetPage().GetNextStartAfter() != nil || p.GetPage().GetEndedAt() != indexerv2.EndedAt_ENDED_AT_END_OF_RANGE {
+				t.Fatalf("%s: ListTransactions page %v err=%v, want no rows, END_OF_RANGE", name, p.GetPage(), e)
+			}
+			c, e := client.CountTransactions(ctx, &indexerv2.CountTransactionsRequest{Filter: f})
+			if e != nil || c.GetCount() != 0 {
+				t.Fatalf("%s: CountTransactions=%d err=%v, want 0", name, c.GetCount(), e)
+			}
+			got := history(ctx, t, &indexerv2.GetTransactionHistoryRequest{Bucket: indexerv2.TimeBucket_TIME_BUCKET_HOUR, TimeRange: window, Filter: f})
+			if !reflect.DeepEqual(got, map[uint64]uint64{historyBase: 0}) {
+				t.Fatalf("%s: history %v, want one empty bucket", name, got)
+			}
 		}
 	})
 

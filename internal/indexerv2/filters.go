@@ -340,6 +340,16 @@ func txSourceQueryIn(f *pb.TransactionFilter, blocks []int64) (string, []string,
 	where, args := w.where()
 	return where, branches, args
 }
+
+// txMatchesNothing reports a filter no transaction matches through a set
+// decided in Go: an empty transaction_types or destinations set, or an empty
+// any_party set (whose SQL still admits every creation). A read would
+// otherwise scan rows up to its budget to find none.
+func txMatchesNothing(f *pb.TransactionFilter) bool {
+	return f.GetTransactionTypes() != nil && len(f.TransactionTypes.Types) == 0 ||
+		f.GetDestinations() != nil && len(f.Destinations.Intervals) == 0 && len(f.Destinations.Creations) == 0 ||
+		f.GetAnyParty() != nil && len(f.AnyParty.Addresses) == 0
+}
 func matchesTx(f *pb.TransactionFilter, t *pb.Transaction) bool {
 	if f == nil {
 		return true

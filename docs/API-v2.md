@@ -104,7 +104,9 @@ one fixed contract fact, never a query language. Blocks and timestamp ranges
 are inclusive. Timestamps refer to block timestamps, not row creation times.
 
 Set fields are messages: absent means no restriction; present and empty means
-match nothing. Different filter fields combine with AND. Transaction
+match nothing, and a read with such a set answers without scanning rows: no
+rows and the end of the range, a zero count, or zero history buckets.
+Different filter fields combine with AND. Transaction
 `destinations` is a union of destination intervals and exact creation keys,
 ANDed with the remaining filters. A destination interval is half open at
 `(block, transaction_index)` precision; it is never rounded to a block. A

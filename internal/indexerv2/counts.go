@@ -46,7 +46,7 @@ func (s *Service) CountTransactions(ctx context.Context, r *pb.CountTransactions
 	if f := r.GetFilter(); f.GetMatchAny() != nil && f.AnyParty == nil && f.TimeRange == nil && f.TransactionTypes == nil && f.Destinations == nil {
 		return s.countTransactionsSQL(ctx, r)
 	}
-	q := query{family: "transactions", blocks: r.GetFilter().GetBlockRange(), times: r.GetFilter().GetTimeRange(), match: func(m proto.Message) bool { return matchesTx(r.Filter, m.(*pb.Transaction)) }}
+	q := query{family: "transactions", blocks: r.GetFilter().GetBlockRange(), times: r.GetFilter().GetTimeRange(), none: txMatchesNothing(r.Filter), match: func(m proto.Message) bool { return matchesTx(r.Filter, m.(*pb.Transaction)) }}
 	q.where, q.branches, q.args = txSourceQuery(r.GetFilter())
 	return s.count(ctx, r, r.Read, q, nil)
 }

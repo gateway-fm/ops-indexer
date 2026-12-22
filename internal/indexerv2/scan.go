@@ -38,9 +38,12 @@ type query struct {
 	// (a transaction-hash filter resolved by hashBlocks): the scan's block
 	// bounds shrink to their range, which prunes every other partition, and
 	// it reads unwindowed.
-	pinned     []int64
-	args       []any
-	retain     bool
+	pinned []int64
+	args   []any
+	retain bool
+	// none marks a filter no row can match (txMatchesNothing): the scan
+	// answers with no rows and reads none.
+	none       bool
 	aggregate  bool
 	searchKind pb.SearchKind
 	onScanned  func(*pb.Key)
@@ -154,7 +157,7 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 		p.EndedAt = pb.EndedAt_ENDED_AT_END_OF_RANGE
 		return nil, p, nil
 	}
-	if s.noMatch {
+	if s.noMatch || q.none {
 		return nil, p, nil
 	}
 	if q.pinned != nil {
