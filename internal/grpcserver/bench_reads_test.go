@@ -372,6 +372,100 @@ func BenchmarkReadPaths(b *testing.B) {
 		}},
 	}...)
 
+	// Reads not anchored at the head: a block range that ends below it or
+	// starts above the lowest block, and a read_at the chain has moved past,
+	// as every later page of a paged read gets. Their block bounds must prune
+	// the partitions on both sides.
+	readAtBlock := func(n uint64) *indexerv2.ReadContext {
+		r, e := v2.ListBlocks(ctx, &indexerv2.ListBlocksRequest{BlockRange: &indexerv2.BlockRange{FromBlock: u64(n), ToBlock: u64(n)}})
+		if e != nil || len(r.GetBlocks()) != 1 {
+			b.Fatalf("block %d: %v", n, e)
+		}
+		return &indexerv2.ReadContext{ReadAt: &indexerv2.ReadAt{BlockNumber: n, BlockHash: r.GetBlocks()[0].GetHash()}}
+	}
+	behind := readAtBlock(head - 40000)
+	transferTx := midTx/25*25 + 3 // carries a log and a token transfer
+	transferBlock := uint64(transferTx/rbTxsPerBlock) + 1
+	internals, err := v2.ListInternalTransactions(ctx, &indexerv2.ListInternalTransactionsRequest{Filter: &indexerv2.InternalFilter{BlockRange: &indexerv2.BlockRange{FromBlock: u64(mid), ToBlock: u64(mid + 10)}}})
+	if err != nil || len(internals.GetInternalTransactions()) == 0 {
+		b.Fatalf("internal calls near block %d: %v", mid, err)
+	}
+	internalTx := internals.GetInternalTransactions()[0].GetKey().GetTransactionHash()
+	oldDay := func() *indexerv2.TimeRange {
+		from := headTS - 6*86400
+		from -= from % 86400
+		return &indexerv2.TimeRange{FromTimestamp: u64(from), ToTimestamp: u64(from + 86400 - 1)}
+	}
+	hotParty := &indexerv2.AddressSet{Addresses: [][]byte{rbBytes(hot)}}
+	cases = append(cases, []struct {
+		name string
+		call func(context.Context) error
+	}{
+		{"v2/past-logs-address-asc-from-recent", func(c context.Context) error {
+			r, e := v2.ListLogs(c, &indexerv2.ListLogsRequest{Page: &indexerv2.PageRequest{Order: indexerv2.Order_ORDER_ASCENDING},
+				Filter: &indexerv2.LogFilter{Addresses: &indexerv2.AddressSet{Addresses: [][]byte{rbBytes(rbContract(1))}}, BlockRange: &indexerv2.BlockRange{FromBlock: u64(head - 300)}}})
+			return nonEmpty(len(r.GetLogs()), e)
+		}},
+		{"v2/past-feed-asc-from-recent", func(c context.Context) error {
+			r, e := v2.ListTransactions(c, &indexerv2.ListTransactionsRequest{Page: &indexerv2.PageRequest{Order: indexerv2.Order_ORDER_ASCENDING},
+				Filter: &indexerv2.TransactionFilter{BlockRange: &indexerv2.BlockRange{FromBlock: u64(head - 100)}}})
+			return nonEmpty(len(r.GetTransactions()), e)
+		}},
+		{"v2/past-logs-any-topic-1000-blocks", func(c context.Context) error {
+			r, e := v2.ListLogs(c, &indexerv2.ListLogsRequest{Filter: &indexerv2.LogFilter{AnyIndexedTopic: hotTopics(100), BlockRange: &indexerv2.BlockRange{FromBlock: u64(mid), ToBlock: u64(mid + 999)}}})
+			return nonEmpty(len(r.GetLogs()), e)
+		}},
+		{"v2/past-count-transfers-one-block", func(c context.Context) error {
+			r, e := v2.CountTokenTransfers(c, &indexerv2.CountTokenTransfersRequest{Filter: &indexerv2.TransferFilter{BlockNumber: u64(transferBlock)}})
+			return nonEmpty(int(r.GetCount()), e)
+		}},
+		{"v2/past-blocks-range", func(c context.Context) error {
+			r, e := v2.ListBlocks(c, &indexerv2.ListBlocksRequest{BlockRange: &indexerv2.BlockRange{FromBlock: u64(mid), ToBlock: u64(mid + 100)}})
+			return nonEmpty(len(r.GetBlocks()), e)
+		}},
+		{"v2/past-count-tx-range", func(c context.Context) error {
+			r, e := v2.CountTransactions(c, &indexerv2.CountTransactionsRequest{Filter: &indexerv2.TransactionFilter{BlockRange: &indexerv2.BlockRange{FromBlock: u64(mid), ToBlock: u64(mid + 999)}}})
+			return nonEmpty(int(r.GetCount()), e)
+		}},
+		{"v2/past-count-transfers-hot-range", func(c context.Context) error {
+			r, e := v2.CountTokenTransfers(c, &indexerv2.CountTokenTransfersRequest{Filter: &indexerv2.TransferFilter{AnyParty: hotParty, BlockRange: &indexerv2.BlockRange{FromBlock: u64(mid), ToBlock: u64(mid + 99999)}}})
+			return nonEmpty(int(r.GetCount()), e)
+		}},
+		{"v2/past-history-day-any-party", history(oldDay(), indexerv2.TimeBucket_TIME_BUCKET_DAY, &indexerv2.TransactionFilter{AnyParty: hotParty})},
+		{"v2/past-logs-one-tx", func(c context.Context) error {
+			r, e := v2.ListLogs(c, &indexerv2.ListLogsRequest{Filter: &indexerv2.LogFilter{TransactionHash: rbBytes(rbTxHash(transferTx))}})
+			return nonEmpty(len(r.GetLogs()), e)
+		}},
+		{"v2/past-internals-one-tx", func(c context.Context) error {
+			r, e := v2.ListInternalTransactions(c, &indexerv2.ListInternalTransactionsRequest{Filter: &indexerv2.InternalFilter{TransactionHash: internalTx}})
+			return nonEmpty(len(r.GetInternalTransactions()), e)
+		}},
+		{"v2/past-feed-read-at-behind", func(c context.Context) error {
+			r, e := v2.ListTransactions(c, &indexerv2.ListTransactionsRequest{Read: behind})
+			return nonEmpty(len(r.GetTransactions()), e)
+		}},
+		{"v2/past-match-any-list-100-to-mid", func(c context.Context) error {
+			f := &indexerv2.TransactionFilter{BlockRange: &indexerv2.BlockRange{FromBlock: u64(floor), ToBlock: u64(mid)},
+				MatchAny: &indexerv2.TransactionMatchAny{From: set(100), To: set(100), TransactionHashes: hashSet(10, 997)}}
+			r, e := v2.ListTransactions(c, &indexerv2.ListTransactionsRequest{Filter: f})
+			return nonEmpty(len(r.GetTransactions()), e)
+		}},
+		{"v2/past-any-party-40-range", func(c context.Context) error {
+			r, e := v2.ListTransactions(c, &indexerv2.ListTransactionsRequest{Filter: &indexerv2.TransactionFilter{AnyParty: set(40),
+				BlockRange: &indexerv2.BlockRange{FromBlock: u64(mid / 2), ToBlock: u64(head - 40000)}}})
+			return nonEmpty(len(r.GetTransactions()), e)
+		}},
+		{"v2/past-count-any-party-hot-range", func(c context.Context) error {
+			r, e := v2.CountTransactions(c, &indexerv2.CountTransactionsRequest{Filter: &indexerv2.TransactionFilter{AnyParty: hotParty,
+				BlockRange: &indexerv2.BlockRange{FromBlock: u64(mid), ToBlock: u64(mid + 99999)}}})
+			return nonEmpty(int(r.GetCount()), e)
+		}},
+		{"v2/past-address-hot-read-at-behind", func(c context.Context) error {
+			r, e := v2.ListTransactions(c, &indexerv2.ListTransactionsRequest{Read: behind, Filter: &indexerv2.TransactionFilter{AnyParty: hotParty}})
+			return nonEmpty(len(r.GetTransactions()), e)
+		}},
+	}...)
+
 	only := os.Getenv("READ_BENCH_ONLY")
 	for _, c := range cases {
 		c := c
