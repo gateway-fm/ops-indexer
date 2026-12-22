@@ -359,3 +359,18 @@ func TestAnyPartyKeepsItsCreationBranch(t *testing.T) {
 	require.True(t, txReadsFew(&pb.TransactionFilter{MatchAny: &pb.TransactionMatchAny{From: &pb.AddressSet{Addresses: [][]byte{branchAddr(1)}}}}, true))
 	require.True(t, txReadsFew(&pb.TransactionFilter{From: &pb.AddressSet{Addresses: [][]byte{branchAddr(1)}}}, true))
 }
+
+// A count pinned to the blocks of a transaction-hash set reads few rows: it
+// keeps the page shape, its rows chosen from the fact table and joined to
+// their blocks after, which a join inside the scan made slower.
+func TestPinnedCountJoinsBlocksAfter(t *testing.T) {
+	pool := migratedPool(t)
+	seedBranchChain(t, pool)
+	rec := &statementTx{}
+	v := snapshotOn(t, pool, func(tx pgx.Tx) pgx.Tx { rec.Tx = tx; return rec }, 300)
+	q := query{family: "transfers", aggregate: true, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT, pinned: []int64{12, 40}}
+	_, _, err := v.scan(q, true)
+	require.NoError(t, err)
+	require.Len(t, rec.sql, 1)
+	require.Contains(t, rec.sql[0], "FROM (SELECT r.* FROM token_transfers r WHERE")
+}

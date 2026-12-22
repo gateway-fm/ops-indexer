@@ -229,7 +229,7 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 		// that joins the blocks inside the scan, where the planner can join
 		// thousands of rows any way it likes, and with its branches folded into
 		// one OR. The ordered branches and the join after the page serve the
-		// few rows of a page.
+		// few rows of a page, and of a count pinned to a few blocks.
 		q.foldBranches()
 	}
 	branches := append([]string(nil), q.branches...)
@@ -323,7 +323,7 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 			few := append([]string{strings.Replace(ordering[0], d.order[0], d.order[0]+"+0", 1)}, ordering[1:]...)
 			pick = " ORDER BY " + strings.Join(few, ",") + fmt.Sprintf(" LIMIT %d", limit)
 		}
-		if count && d.join != "" {
+		if count && d.join != "" && q.pinned == nil {
 			return "SELECT " + d.columns + " FROM " + d.table + " " + d.join + " WHERE " + strings.Join(w, " AND ") + order, a
 		}
 		if d.join == "" && len(branches) == 0 {
