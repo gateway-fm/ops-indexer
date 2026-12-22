@@ -26,7 +26,7 @@ The indexer does not do tenant-aware access control, rate limiting, or audit log
 
 ### Moving from V1 to V2
 
-Every V1 read has a V2 equivalent ([API-v2.md](API-v2.md)). V2 takes typed bytes instead of hex strings, pages by key only (no offsets or numbered pages), and answers an exact result or a typed error.
+Every V1 read has a V2 equivalent ([API-v2.md](API-v2.md)) within V2's fixed resource bounds. V2 takes typed bytes instead of hex strings, pages by key only (no offsets or numbered pages), and answers an exact result or a typed error, `COUNT_BUDGET_EXCEEDED` past a bound. One bound decides a V1 read: unfiltered `HOUR` history examines at most 1,500,000 blocks, V1's 168-hour window on a chain of up to 2 blocks per second.
 
 | V1 RPC | V2 equivalent |
 |---|---|
@@ -45,7 +45,7 @@ Every V1 read has a V2 equivalent ([API-v2.md](API-v2.md)). V2 takes typed bytes
 | `ListTokenBalances`, `BatchGetTokenBalances` | `ListBalances` |
 | `ListInternalTransactions` | `ListInternalTransactions` |
 | `GetChainStats` | `GetChainStats` |
-| `GetTransactionHistory` | `GetTransactionHistory` with an explicit time range, optionally filtered; `GetDailyStats` for the ingest-maintained day rows |
+| `GetTransactionHistory` | `GetTransactionHistory` with an explicit time range, optionally filtered (unfiltered `HOUR`: at most 1,500,000 blocks); `GetDailyStats` for the ingest-maintained day rows |
 | `GetGasPrices` | `GetGasPrices` (stored percentile values, not interpolated) |
 | `GetDailyStats` | `GetDailyStats` |
 | `Search` | `Search` |

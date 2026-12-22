@@ -149,3 +149,13 @@ func TestHistoryReadsAtMostItsRowBudget(t *testing.T) {
 		require.Equal(t, "COUNT_BUDGET_EXCEEDED", reasonOf(err), name)
 	}
 }
+
+// Unfiltered HOUR history reads only blocks, one row per block: its budget
+// covers the 168 hours of the V1 hourly read it replaces on a chain of 2
+// blocks per second, with headroom; a longer or denser window is
+// COUNT_BUDGET_EXCEEDED. Every other history read keeps maxHistoryRows.
+func TestHistoryRowBudgets(t *testing.T) {
+	require.GreaterOrEqual(t, maxHourBlockRows, 168*3600*2*6/5, "168 hours at 2 blocks per second, with a fifth of headroom")
+	require.Equal(t, maxHourBlockRows, historyRowBudget(nil))
+	require.Equal(t, maxHistoryRows, historyRowBudget(&pb.TransactionFilter{MatchAny: &pb.TransactionMatchAny{}}))
+}

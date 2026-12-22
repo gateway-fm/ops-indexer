@@ -15,11 +15,15 @@ import (
 
 const (
 	maxHistoryBuckets = 1000
-	// maxHistoryRows bounds the rows one history read examines: blocks for an
-	// unfiltered HOUR window, matching transactions for an SQL-decided filter.
-	// Past it the read fails with COUNT_BUDGET_EXCEEDED instead of growing
-	// with the chain. A Go-matched filter keeps the row scan's own budget.
+	// maxHistoryRows bounds the matching transactions one SQL-decided history
+	// filter counts. Past it the read fails with COUNT_BUDGET_EXCEEDED instead
+	// of growing with the chain. A Go-matched filter keeps the row scan's own
+	// budget.
 	maxHistoryRows = 250_000
+	// maxHourBlockRows bounds the blocks an unfiltered HOUR window reads, one
+	// row each: the 168 hours of the V1 hourly read on a chain of 2 blocks per
+	// second (1,209,600 blocks), with a fifth of headroom.
+	maxHourBlockRows = 1_500_000
 	// mondayOffset aligns WEEK buckets to Monday 00:00 UTC: the epoch was a
 	// Thursday, and 1970-01-05 the first Monday.
 	mondayOffset = 4 * 86400
@@ -48,8 +52,9 @@ func bucketGeometry(b pb.TimeBucket) (width, offset uint64, ok bool) {
 // decrease), and the exact-aggregate rules apply to it, so a window that may
 // include pruned blocks is HISTORY_PRUNED and one that may include blocks
 // below the index run is INDEXER_BEHIND; neither is clipped. Such a count
-// reads at most maxHistoryRows rows, or the row scan's budget for a
-// Go-matched filter, and fails with COUNT_BUDGET_EXCEEDED past it.
+// reads at most historyRowBudget rows, or the row scan's budget for a
+// Go-matched filter, and fails with COUNT_BUDGET_EXCEEDED past it. A filter
+// no transaction can match (txMatchesNothing) counts zero without a read.
 func (s *Service) GetTransactionHistory(ctx context.Context, r *pb.GetTransactionHistoryRequest) (*pb.GetTransactionHistoryResponse, error) {
 	if e := validateMessage(r); e != nil {
 		return nil, e
@@ -94,7 +99,7 @@ func (s *Service) GetTransactionHistory(ctx context.Context, r *pb.GetTransactio
 			return nil, e
 		}
 		if found {
-			if counts, e = v.countHistory(r.Filter, first, last, from, to, width, offset, maxHistoryRows); e != nil {
+			if counts, e = v.countHistory(r.Filter, first, last, from, to, width, offset, historyRowBudget(r.Filter)); e != nil {
 				return nil, e
 			}
 		}
@@ -283,4 +288,13 @@ func (v *snapshot) countHistory(f *pb.TransactionFilter, first, last, from, to, 
 		return nil, failureCount()
 	}
 	return counts, nil
+}
+
+// historyRowBudget is the rows countHistory may examine for f: the blocks of
+// an unfiltered (HOUR) window, else the matching transactions.
+func historyRowBudget(f *pb.TransactionFilter) int {
+	if f == nil {
+		return maxHourBlockRows
+	}
+	return maxHistoryRows
 }

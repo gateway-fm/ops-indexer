@@ -198,7 +198,9 @@ starts strictly after `GetChainView.pruned_through_timestamp`. When indexing
 began above the retention floor, it starts strictly after the timestamp of
 block `PageInfo.run_floor_block`, which `GetBlock` returns. The first and last
 buckets count only the part inside the range. An unfiltered HOUR window sums
-the indexed blocks' `transaction_count` and examines at most 250,000 blocks.
+the indexed blocks' `transaction_count` and examines at most 1,500,000 blocks:
+the 168 hours V1's hourly history covers, on a chain of up to 2 blocks per
+second, with headroom; a longer window on such a chain needs DAY buckets.
 Sender, recipient, hash and `match_any` filters count in SQL and examine at
 most 250,000 matching transactions. `any_party`, `destinations` and
 `transaction_types` take the row scan with its 20,000-row budget. Past its
@@ -292,7 +294,8 @@ PostgreSQL paging contract; no replacement paging service supplies their data.
 | Each child family per parent | 20,000, also subject to global rows/bytes |
 | Exact counterparties | 4,096 |
 | History buckets | 1,000 |
-| History rows examined (unfiltered HOUR blocks, SQL-filtered transactions) | 250,000 |
+| History blocks examined (unfiltered HOUR) | 1,500,000 |
+| History transactions examined (SQL-decided filter) | 250,000 |
 | `any_indexed_topic` block range without a transaction selector | 1,000 blocks |
 | Daily statistics range | 3,660 days |
 | Gas price sample | 10,000 transactions |
