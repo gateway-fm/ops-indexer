@@ -38,15 +38,12 @@ type query struct {
 	// (a transaction-hash filter resolved by hashBlocks): the scan's block
 	// bounds shrink to their range, which prunes every other partition, and
 	// it reads unwindowed.
-	pinned []int64
-	args   []any
-	retain bool
-	// countBudget makes a retained count fail like an unretained one: over
-	// the row budget or past the statement timeout it is COUNT_BUDGET_EXCEEDED.
-	countBudget bool
-	aggregate   bool
-	searchKind  pb.SearchKind
-	onScanned   func(*pb.Key)
+	pinned     []int64
+	args       []any
+	retain     bool
+	aggregate  bool
+	searchKind pb.SearchKind
+	onScanned  func(*pb.Key)
 }
 
 func keyValues(f string, k *pb.Key) ([]any, error) {
@@ -351,7 +348,7 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 			}
 			if scanned >= maxRows || s.scanned >= maxRows {
 				if count {
-					if q.retain && !q.countBudget {
+					if q.retain {
 						return read, true, budget()
 					}
 					return read, true, failureCount()
@@ -400,7 +397,7 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 		}
 		rows, e := s.tx.Query(s.ctx, sql, a...)
 		if e != nil {
-			if count && (!q.retain || q.countBudget) {
+			if count && !q.retain {
 				return nil, nil, countError(s.ctx, e)
 			}
 			return nil, nil, mapError(s.ctx, e)
@@ -413,7 +410,7 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 			return nil, nil, ferr
 		}
 		if e = rows.Err(); e != nil {
-			if count && (!q.retain || q.countBudget) {
+			if count && !q.retain {
 				return nil, nil, countError(s.ctx, e)
 			}
 			return nil, nil, mapError(s.ctx, e)

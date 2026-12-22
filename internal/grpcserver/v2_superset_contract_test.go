@@ -562,4 +562,20 @@ func TestV2Superset(t *testing.T) {
 			t.Fatalf("all transfers: %v err=%v", p, e)
 		}
 	})
+
+	// A filtered history count keeps only each matching transaction's
+	// timestamp: the response size budget of a list does not apply to it.
+	t.Run("filtered_history_is_not_charged_response_size", func(t *testing.T) {
+		ctx := reset(t)
+		// 720 transactions of 24 KiB input each, over 16 MiB together.
+		exec(ctx, t, `INSERT INTO transactions (hash,block_number,block_timestamp,tx_index,from_address,to_address,value,gas_used,gas_price,nonce,tx_type,input_data,status)
+ SELECT '0x'||lpad(to_hex(1048576+i),64,'0'),2,1700000002,i,'0xaaa0000000000000000000000000000000000001','0xbbb0000000000000000000000000000000000002',1,21000,1,0,0,'0x'||repeat('ab',24576),1 FROM generate_series(1,720) i`)
+		window := &indexerv2.TimeRange{FromTimestamp: ptrV2(uint64(historyBase)), ToTimestamp: ptrV2(uint64(1_700_000_100))}
+		got := history(ctx, t, &indexerv2.GetTransactionHistoryRequest{Bucket: indexerv2.TimeBucket_TIME_BUCKET_HOUR, TimeRange: window,
+			Filter: &indexerv2.TransactionFilter{AnyParty: &indexerv2.AddressSet{Addresses: [][]byte{v2Address("aaa0000000000000000000000000000000000001")}}}})
+		if !reflect.DeepEqual(got, map[uint64]uint64{historyBase: 725}) {
+			t.Fatalf("history %v, want 725 in one bucket", got)
+		}
+	})
+
 }

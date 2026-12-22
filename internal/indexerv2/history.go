@@ -216,20 +216,23 @@ func (v *snapshot) countHistory(f *pb.TransactionFilter, first, last, from, to, 
 	if f != nil && !historySQLExact(f) {
 		windowed := proto.Clone(f).(*pb.TransactionFilter)
 		windowed.TimeRange = &pb.TimeRange{FromTimestamp: &from, ToTimestamp: &to}
-		q := query{family: "transactions", aggregate: true, retain: true, countBudget: true, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT,
+		// The matcher counts each matching transaction into its bucket and
+		// keeps none: a count is not charged the response size of the rows
+		// it reads, only the scan's row budget.
+		q := query{family: "transactions", aggregate: true, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT,
 			blocks: &pb.BlockRange{FromBlock: &first, ToBlock: &last},
-			match:  func(m proto.Message) bool { return matchesTx(windowed, m.(*pb.Transaction)) }}
+			match: func(m proto.Message) bool {
+				if t := m.(*pb.Transaction); matchesTx(windowed, t) {
+					counts[(t.BlockTimestamp-offset)/width*width+offset]++
+				}
+				return false
+			}}
 		q.where, q.args = txSourceWhere(f)
-		rows, _, e := v.scan(q, true)
-		if e != nil {
+		if _, _, e := v.scan(q, true); e != nil {
 			if statusResource(e) {
 				return nil, failureCount()
 			}
 			return nil, e
-		}
-		for _, m := range rows {
-			ts := m.(*pb.Transaction).BlockTimestamp
-			counts[(ts-offset)/width*width+offset]++
 		}
 		return counts, nil
 	}
