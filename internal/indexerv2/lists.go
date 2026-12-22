@@ -7,6 +7,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// emptySet reports a present, empty address set: it matches nothing, and
+// these lists match it in Go, so a read would scan rows to its budget.
+func emptySet(s *pb.AddressSet) bool { return s != nil && len(s.Addresses) == 0 }
+
 func validateAddressPair(a, b *pb.AddressSet) error {
 	if e := addresses(a); e != nil {
 		return e
@@ -193,7 +197,7 @@ func (s *Service) ListContracts(ctx context.Context, r *pb.ListContractsRequest)
 		return nil, e
 	}
 	defer v.close()
-	q := query{family: "contracts", page: r.Page, blocks: r.BlockRange, times: nil, consistency: pb.Consistency_CONSISTENCY_CURRENT}
+	q := query{family: "contracts", page: r.Page, blocks: r.BlockRange, times: nil, consistency: pb.Consistency_CONSISTENCY_CURRENT, none: emptySet(r.Addresses)}
 	q.match = func(m proto.Message) bool {
 		x := m.(*pb.Contract)
 		return addressMatch(r.Addresses, x.Key.Address) && (r.Verified == nil || *r.Verified == x.GetVerified())
@@ -223,7 +227,7 @@ func (s *Service) ListTokens(ctx context.Context, r *pb.ListTokensRequest) (*pb.
 		return nil, e
 	}
 	defer v.close()
-	q := query{family: "tokens", page: r.Page, blocks: r.BlockRange, times: nil, consistency: pb.Consistency_CONSISTENCY_CURRENT}
+	q := query{family: "tokens", page: r.Page, blocks: r.BlockRange, times: nil, consistency: pb.Consistency_CONSISTENCY_CURRENT, none: emptySet(r.Addresses)}
 	q.match = func(m proto.Message) bool {
 		x := m.(*pb.Token)
 		return addressMatch(r.Addresses, x.Key.Address) && (r.TokenType == "" || r.TokenType == x.TokenType) && (r.Search == "" || containsFold(x.Symbol, r.Search) || containsFold(x.GetName(), r.Search) || containsFold(hexString(x.Key.Address), r.Search))
@@ -253,7 +257,7 @@ func (s *Service) ListAddresses(ctx context.Context, r *pb.ListAddressesRequest)
 		return nil, e
 	}
 	defer v.close()
-	q := query{family: "addresses", page: r.Page, blocks: nil, times: nil, consistency: pb.Consistency_CONSISTENCY_CURRENT}
+	q := query{family: "addresses", page: r.Page, blocks: nil, times: nil, consistency: pb.Consistency_CONSISTENCY_CURRENT, none: emptySet(r.Addresses)}
 	q.match = func(m proto.Message) bool {
 		x := m.(*pb.Address)
 		return addressMatch(r.Addresses, x.Key.Address) && (r.ContractsOnly == nil || *r.ContractsOnly == x.GetIsContract())
@@ -283,7 +287,7 @@ func (s *Service) ListBalances(ctx context.Context, r *pb.ListBalancesRequest) (
 		return nil, e
 	}
 	defer v.close()
-	q := query{family: "balances", page: r.Page, blocks: nil, times: nil, consistency: pb.Consistency_CONSISTENCY_CURRENT}
+	q := query{family: "balances", page: r.Page, blocks: nil, times: nil, consistency: pb.Consistency_CONSISTENCY_CURRENT, none: emptySet(r.Addresses) || emptySet(r.Tokens)}
 	q.match = func(m proto.Message) bool {
 		x := m.(*pb.Balance)
 		return addressMatch(r.Addresses, x.Key.Address) && addressMatch(r.Tokens, x.Key.TokenAddress)
@@ -313,7 +317,7 @@ func (s *Service) ListHolders(ctx context.Context, r *pb.ListHoldersRequest) (*p
 		return nil, e
 	}
 	defer v.close()
-	q := query{family: "holders", page: r.Page, blocks: nil, times: nil, consistency: pb.Consistency_CONSISTENCY_CURRENT}
+	q := query{family: "holders", page: r.Page, blocks: nil, times: nil, consistency: pb.Consistency_CONSISTENCY_CURRENT, none: emptySet(r.Addresses)}
 	q.match = func(m proto.Message) bool { return addressMatch(r.Addresses, m.(*pb.Holder).Key.Address) }
 	q.where = `r.token_address=@1@`
 	q.args = []any{hexString(r.TokenAddress)}

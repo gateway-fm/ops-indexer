@@ -593,6 +593,41 @@ func TestV2Superset(t *testing.T) {
 		}
 	})
 
+	// An empty address or token set matches nothing on the current-state and
+	// creation lists too: the read ends at once instead of scanning rows to
+	// its budget.
+	t.Run("empty_sets_match_nothing_without_a_scan", func(t *testing.T) {
+		ctx := reset(t)
+		for _, q := range []string{
+			`INSERT INTO address_stats(address,tx_count,sent_count,first_seen,last_seen,is_contract) SELECT '0xcd'||lpad(to_hex(i),38,'0'),1,1,1,1,false FROM generate_series(1,$1) i`,
+			`INSERT INTO contracts(address,bytecode,creator,creation_tx,block_number) SELECT '0xcd'||lpad(to_hex(i),38,'0'),'0x60','0xaaa0000000000000000000000000000000000001','0x'||lpad(to_hex(i),64,'0'),1 FROM generate_series(1,$1) i`,
+			`INSERT INTO tokens(address,symbol,name,decimals,token_type,total_supply,holder_count,transfer_count,block_number) SELECT '0xcd'||lpad(to_hex(i),38,'0'),'T','T',18,'ERC20',1,1,1,1 FROM generate_series(1,$1) i`,
+			`INSERT INTO token_balances_current(token_address,address,balance,block_number) SELECT '0xeee0000000000000000000000000000000000005','0xcd'||lpad(to_hex(i),38,'0'),1,1 FROM generate_series(1,$1) i`,
+		} {
+			exec(ctx, t, q, v2svc.MaxRows+1)
+		}
+		empty := &indexerv2.AddressSet{}
+		token := v2Address("eee0000000000000000000000000000000000005")
+		ended := func(name string, p *indexerv2.PageInfo, n int, e error) {
+			t.Helper()
+			if e != nil || n != 0 || p.GetNextStartAfter() != nil || p.GetEndedAt() != indexerv2.EndedAt_ENDED_AT_END_OF_RANGE {
+				t.Fatalf("%s: %d rows, page %v err=%v, want no rows and END_OF_RANGE", name, n, p, e)
+			}
+		}
+		c, e := client.ListContracts(ctx, &indexerv2.ListContractsRequest{Addresses: empty})
+		ended("contracts", c.GetPage(), len(c.GetContracts()), e)
+		k, e := client.ListTokens(ctx, &indexerv2.ListTokensRequest{Addresses: empty})
+		ended("tokens", k.GetPage(), len(k.GetTokens()), e)
+		a, e := client.ListAddresses(ctx, &indexerv2.ListAddressesRequest{Addresses: empty})
+		ended("addresses", a.GetPage(), len(a.GetAddresses()), e)
+		b, e := client.ListBalances(ctx, &indexerv2.ListBalancesRequest{Addresses: empty})
+		ended("balances by address", b.GetPage(), len(b.GetBalances()), e)
+		b, e = client.ListBalances(ctx, &indexerv2.ListBalancesRequest{Tokens: empty})
+		ended("balances by token", b.GetPage(), len(b.GetBalances()), e)
+		h, e := client.ListHolders(ctx, &indexerv2.ListHoldersRequest{TokenAddress: token, Addresses: empty})
+		ended("holders", h.GetPage(), len(h.GetHolders()), e)
+	})
+
 	// A filtered history count keeps only each matching transaction's
 	// timestamp: the response size budget of a list does not apply to it.
 	t.Run("filtered_history_is_not_charged_response_size", func(t *testing.T) {
