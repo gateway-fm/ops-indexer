@@ -527,28 +527,84 @@ func (v *snapshot) logSource(f *pb.LogFilter) (string, []any, error) {
 	}
 	blocks := []int64{}
 	if len(s.Hashes) > 0 {
-		rows, e := v.tx.Query(v.ctx, `SELECT DISTINCT block_number FROM transactions WHERE hash=ANY($1::text[]) AND block_number BETWEEN $2 AND $3`,
-			hashTexts(s), int64(max(v.runFloor, v.history)), int64(v.anchor.BlockNumber))
-		if e != nil {
-			return "", nil, mapError(v.ctx, e)
-		}
-		for rows.Next() {
-			var n int64
-			if e = rows.Scan(&n); e != nil {
-				rows.Close()
-				return "", nil, mapError(v.ctx, e)
-			}
-			if n < 0 {
-				rows.Close()
-				return "", nil, dataError()
-			}
-			blocks = append(blocks, n)
-		}
-		rows.Close()
-		if e = rows.Err(); e != nil {
-			return "", nil, mapError(v.ctx, e)
+		var e error
+		if blocks, e = v.hashBlocks(hashTexts(s), f.GetBlockRange(), f.BlockNumber); e != nil {
+			return "", nil, e
 		}
 	}
 	where, args := logSourceWhere(f, blocks)
 	return where, args, nil
+}
+
+// hashBlocksWindow is the first block window hashBlocks probes below the anchor.
+var hashBlocksWindow uint64 = 1 << 16
+
+// hashBlocks returns the retained blocks holding the given transactions,
+// within the filter's block range or block when it has one. A hash key is per
+// partition, so every hash probes every partition the read reaches. The read
+// therefore goes newest first, in block windows that double, and a hash
+// leaves the set once found: a set of recent transactions resolves in the
+// newest partitions, and only a hash not yet found reaches older ones. A
+// transaction hash is in at most one retained block.
+func (v *snapshot) hashBlocks(hashes []string, r *pb.BlockRange, block *uint64) ([]int64, error) {
+	lo, hi := max(v.runFloor, v.history), v.anchor.BlockNumber
+	if r != nil && r.FromBlock != nil {
+		lo = max(lo, *r.FromBlock)
+	}
+	if r != nil && r.ToBlock != nil {
+		hi = min(hi, *r.ToBlock)
+	}
+	if block != nil {
+		lo, hi = max(lo, *block), min(hi, *block)
+	}
+	blocks := []int64{}
+	seen := map[int64]bool{}
+	remaining := hashes
+	for width, top := hashBlocksWindow, hi; len(remaining) > 0 && lo <= top; width *= 2 {
+		bottom := lo
+		if top-lo >= width {
+			bottom = top - width + 1
+		}
+		rows, e := v.tx.Query(v.ctx, `SELECT hash, block_number FROM transactions WHERE hash=ANY($1::text[]) AND block_number BETWEEN $2 AND $3`,
+			remaining, int64(bottom), int64(top))
+		if e != nil {
+			return nil, mapError(v.ctx, e)
+		}
+		found := map[string]bool{}
+		for rows.Next() {
+			var h string
+			var n int64
+			if e = rows.Scan(&h, &n); e != nil {
+				rows.Close()
+				return nil, mapError(v.ctx, e)
+			}
+			if n < 0 {
+				rows.Close()
+				return nil, dataError()
+			}
+			found[h] = true
+			if !seen[n] {
+				seen[n] = true
+				blocks = append(blocks, n)
+			}
+		}
+		rows.Close()
+		if e = rows.Err(); e != nil {
+			return nil, mapError(v.ctx, e)
+		}
+		if len(found) > 0 {
+			left := make([]string, 0, len(remaining)-len(found))
+			for _, h := range remaining {
+				if !found[h] {
+					left = append(left, h)
+				}
+			}
+			remaining = left
+		}
+		if bottom == lo {
+			break
+		}
+		top = bottom - 1
+	}
+	return blocks, nil
 }

@@ -172,3 +172,62 @@ func mustHex(t *testing.T, s string) []byte {
 func md5Hex(s string) string { h := md5.Sum([]byte(s)); return hex.EncodeToString(h[:]) }
 
 func repeat0(n int) string { return strings.Repeat("0", n) }
+
+// hashBlocks resolves a transaction-hash set newest first in growing block
+// windows and stops probing once every hash is found (RD-1721). It returns
+// exactly the blocks one statement over the whole range returns, with or
+// without a block range or block, for hashes found, missing and repeated.
+func TestHashBlocksMatchesOneStatement(t *testing.T) {
+	pool := migratedPool(t)
+	seedBranchChain(t, pool)
+	defer func(w uint64) { hashBlocksWindow = w }(hashBlocksWindow)
+	ctx := context.Background()
+	var hashes []string
+	for _, i := range []int{3, 4, 30, 31, 300, 451, 600, 899, 902} {
+		hashes = append(hashes, "0x"+md5Hex(fmt.Sprintf("t%d", i))+md5Hex(fmt.Sprintf("u%d", i)))
+	}
+	hashes = append(hashes, "0x"+repeat0(64))
+	u := func(v uint64) *uint64 { return &v }
+	cases := []struct {
+		name  string
+		r     *pb.BlockRange
+		block *uint64
+	}{
+		{"whole range", nil, nil},
+		{"block range", &pb.BlockRange{FromBlock: u(10), ToBlock: u(200)}, nil},
+		{"open range", &pb.BlockRange{FromBlock: u(150)}, nil},
+		{"one block", nil, u(100)},
+		{"empty range", &pb.BlockRange{FromBlock: u(400)}, nil},
+	}
+	for _, window := range []uint64{1, 7, 1 << 16} {
+		hashBlocksWindow = window
+		for _, c := range cases {
+			tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+			require.NoError(t, err)
+			s := &snapshot{ctx: ctx, tx: tx, cleanup: func() {}, cancel: func() {}, anchor: &pb.ReadAt{BlockNumber: 300}}
+			got, err := s.hashBlocks(hashes, c.r, c.block)
+			require.NoError(t, err)
+			lo, hi := uint64(0), uint64(300)
+			if c.r != nil && c.r.FromBlock != nil {
+				lo = *c.r.FromBlock
+			}
+			if c.r != nil && c.r.ToBlock != nil {
+				hi = *c.r.ToBlock
+			}
+			if c.block != nil {
+				lo, hi = max(lo, *c.block), min(hi, *c.block)
+			}
+			var want []int64
+			rows, err := tx.Query(ctx, `SELECT DISTINCT block_number FROM transactions WHERE hash=ANY($1::text[]) AND block_number BETWEEN $2 AND $3`, hashes, int64(lo), int64(hi))
+			require.NoError(t, err)
+			for rows.Next() {
+				var n int64
+				require.NoError(t, rows.Scan(&n))
+				want = append(want, n)
+			}
+			rows.Close()
+			_ = tx.Rollback(ctx)
+			require.ElementsMatch(t, want, got, "window %d, %s", window, c.name)
+		}
+	}
+}
