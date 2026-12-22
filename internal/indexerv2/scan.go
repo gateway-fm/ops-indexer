@@ -426,3 +426,20 @@ const (
 )
 
 func failureCount() error { return failure(codes.ResourceExhausted, "COUNT_BUDGET_EXCEEDED") }
+
+// foldBranches puts the branches back into one OR condition. A small address
+// set's rows are few: one bitmap read of them all costs less than ordered
+// branches, whose cached plan, estimated for an average set, can walk the
+// feed index past every row looking for a sparse set's.
+func (q *query) foldBranches() {
+	if len(q.branches) == 0 {
+		return
+	}
+	or := "(" + strings.Join(q.branches, " OR ") + ")"
+	if q.where == "" {
+		q.where = or
+	} else {
+		q.where += " AND " + or
+	}
+	q.branches = nil
+}

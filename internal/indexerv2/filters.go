@@ -196,9 +196,11 @@ const (
 // from the addresses' stored counts (column of address_stats): about two
 // pages of rows at the set's average density. No index returns an address
 // set's rows in block order, and a page of a busy address must not sort the
-// rows of its whole history; a small set, or a sparse one whose rows a page
-// reaches only across most of the history, reads unwindowed (0).
-func (v *snapshot) windowFor(column string, page *pb.PageRequest, sets ...*pb.AddressSet) (uint64, error) {
+// rows of its whole history; a sparse set, whose rows a page reaches only
+// across most of the history, reads unwindowed (0). small reports a set of at
+// most windowMinRows rows, which reads them all in one statement
+// (query.foldBranches).
+func (v *snapshot) windowFor(column string, page *pb.PageRequest, sets ...*pb.AddressSet) (window uint64, small bool, err error) {
 	var addresses []string
 	for _, s := range sets {
 		if s != nil {
@@ -206,15 +208,18 @@ func (v *snapshot) windowFor(column string, page *pb.PageRequest, sets ...*pb.Ad
 		}
 	}
 	if len(addresses) == 0 {
-		return 0, nil
+		return 0, false, nil
 	}
 	var rows int64
 	if e := v.tx.QueryRow(v.ctx, `SELECT COALESCE(sum(`+column+`),0)::bigint FROM address_stats WHERE address=ANY($1::text[])`, addresses).Scan(&rows); e != nil {
-		return 0, mapError(v.ctx, e)
+		return 0, false, mapError(v.ctx, e)
+	}
+	if rows <= windowMinRows {
+		return 0, true, nil
 	}
 	low := max(v.history, v.runFloor)
-	if rows <= windowMinRows || v.anchor.BlockNumber < low {
-		return 0, nil
+	if v.anchor.BlockNumber < low {
+		return 0, false, nil
 	}
 	span := v.anchor.BlockNumber - low + 1
 	size := uint64(25)
@@ -223,9 +228,9 @@ func (v *snapshot) windowFor(column string, page *pb.PageRequest, sets ...*pb.Ad
 	}
 	w := 2 * (size + 1) * span / uint64(rows)
 	if w >= span/2 {
-		return 0, nil
+		return 0, false, nil
 	}
-	return max(w, minScanWindow), nil
+	return max(w, minScanWindow), false, nil
 }
 
 // scanAddresses is col=ANY(set), or col=value for a single address: with an

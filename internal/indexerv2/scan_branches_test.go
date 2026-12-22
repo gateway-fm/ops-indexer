@@ -252,27 +252,42 @@ func TestWindowForSizesFromStoredCounts(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback(ctx) }()
 	s := &snapshot{ctx: ctx, tx: tx, cleanup: func() {}, cancel: func() {}, anchor: &pb.ReadAt{BlockNumber: 1_000_000}}
-	busy, err := s.windowFor("tx_count", nil, nil, &pb.AddressSet{Addresses: [][]byte{branchAddr(1)}}, nil)
+	busy, _, err := s.windowFor("tx_count", nil, nil, &pb.AddressSet{Addresses: [][]byte{branchAddr(1)}}, nil)
 	require.NoError(t, err)
 	require.Equal(t, uint64(minScanWindow), busy, "a page of 26 rows at 0.3 per block needs about 173 blocks; the floor is the minimum window")
-	sparse, err := s.windowFor("tx_count", nil, &pb.AddressSet{Addresses: [][]byte{branchAddr(2)}})
+	sparse, sparseSmall, err := s.windowFor("tx_count", nil, &pb.AddressSet{Addresses: [][]byte{branchAddr(2)}})
 	require.NoError(t, err)
 	require.Zero(t, sparse)
-	unknown, err := s.windowFor("tx_count", nil, &pb.AddressSet{Addresses: [][]byte{branchAddr(5)}})
+	require.True(t, sparseSmall, "10 rows read in one statement")
+	unknown, unknownSmall, err := s.windowFor("tx_count", nil, &pb.AddressSet{Addresses: [][]byte{branchAddr(5)}})
 	require.NoError(t, err)
 	require.Zero(t, unknown)
-	none, err := s.windowFor("tx_count", nil, nil, nil)
+	require.True(t, unknownSmall)
+	none, _, err := s.windowFor("tx_count", nil, nil, nil)
 	require.NoError(t, err)
 	require.Zero(t, none)
 	// At most windowMinRows rows read unwindowed, however dense.
-	small, err := s.windowFor("tx_count", nil, &pb.AddressSet{Addresses: [][]byte{branchAddr(3)}})
+	small, isSmall, err := s.windowFor("tx_count", nil, &pb.AddressSet{Addresses: [][]byte{branchAddr(3)}})
 	require.NoError(t, err)
 	require.Zero(t, small)
+	require.True(t, isSmall)
 	s.anchor.BlockNumber = 50_000
-	larger, err := s.windowFor("tx_count", nil, &pb.AddressSet{Addresses: [][]byte{branchAddr(4)}})
+	larger, largerSmall, err := s.windowFor("tx_count", nil, &pb.AddressSet{Addresses: [][]byte{branchAddr(4)}})
 	require.NoError(t, err)
 	require.Equal(t, uint64(minScanWindow), larger)
-	both, err := s.windowFor("tx_count", &pb.PageRequest{PageSize: 100}, &pb.AddressSet{Addresses: [][]byte{branchAddr(1)}}, &pb.AddressSet{Addresses: [][]byte{branchAddr(2)}})
+	require.False(t, largerSmall)
+	both, _, err := s.windowFor("tx_count", &pb.PageRequest{PageSize: 100}, &pb.AddressSet{Addresses: [][]byte{branchAddr(1)}}, &pb.AddressSet{Addresses: [][]byte{branchAddr(2)}})
 	require.NoError(t, err)
 	require.Equal(t, uint64(minScanWindow), both)
+}
+
+// A folded query is the same filter as one OR condition after its shared ones.
+func TestFoldBranches(t *testing.T) {
+	q := query{where: "r.status=@1@", branches: []string{"r.from_address=@2@", "r.to_address=@2@"}}
+	q.foldBranches()
+	require.Equal(t, "r.status=@1@ AND (r.from_address=@2@ OR r.to_address=@2@)", q.where)
+	require.Nil(t, q.branches)
+	q = query{branches: []string{"a", "b"}}
+	q.foldBranches()
+	require.Equal(t, "(a OR b)", q.where)
 }
