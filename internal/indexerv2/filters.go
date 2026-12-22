@@ -248,7 +248,7 @@ func validateLog(f *pb.LogFilter) error {
 	if e := addresses(f.Addresses); e != nil {
 		return e
 	}
-	for _, s := range []*pb.HashSet{f.Topic0, f.Topic1, f.Topic2, f.Topic3} {
+	for _, s := range []*pb.HashSet{f.Topic0, f.Topic1, f.Topic2, f.Topic3, f.TransactionHashes, f.AnyIndexedTopic} {
 		if e := hashes(s); e != nil {
 			return e
 		}
@@ -256,8 +256,23 @@ func validateLog(f *pb.LogFilter) error {
 	if f.TransactionHash != nil && len(f.TransactionHash) != 32 || f.BlockNumber != nil && *f.BlockNumber > math.MaxInt64 {
 		return invalid("INVALID_FILTER")
 	}
-	return validateRange(f.BlockRange, nil)
+	if e := validateRange(f.BlockRange, nil); e != nil {
+		return e
+	}
+	// topic1-3 have no index, so any_indexed_topic needs a narrower selector
+	// that does: transaction hashes, one block, or a bounded block range.
+	if f.AnyIndexedTopic != nil && f.TransactionHashes == nil && f.TransactionHash == nil && f.BlockNumber == nil {
+		b := f.BlockRange
+		if b == nil || b.FromBlock == nil || b.ToBlock == nil || *b.ToBlock-*b.FromBlock >= maxIndexedTopicBlocks {
+			return invalid("INVALID_FILTER")
+		}
+	}
+	return nil
 }
+
+// maxIndexedTopicBlocks bounds the block range an any_indexed_topic filter
+// may scan without a transaction-hash selector.
+const maxIndexedTopicBlocks = 1000
 
 // targetsTxWhere narrows a transaction scan to the rows an aggregate's targets
 // sent or received, the addresses its matcher compares, and adds the filter's
@@ -282,8 +297,9 @@ var logTopicColumns = [4]string{"r.topic0", "r.topic1", "r.topic2", "r.topic3"}
 // address and topic indexes narrow the candidates and the scan budget counts
 // matching rows, not every log a selective filter walks. Addresses and
 // topics are stored lowercase, the form hexString writes. matchesLog still
-// checks every predicate on the rows that come back.
-func logSourceWhere(f *pb.LogFilter) (string, []any) {
+// checks every predicate on the rows that come back. hashBlocks, when not
+// nil, are the blocks holding f.TransactionHashes (see snapshot.logSource).
+func logSourceWhere(f *pb.LogFilter, hashBlocks []int64) (string, []any) {
 	w := &sqlArgs{}
 	if s := f.GetAddresses(); s != nil {
 		w.conditions = append(w.conditions, "r.address=ANY("+w.add(addressTexts(s))+"::text[])")
@@ -296,6 +312,16 @@ func logSourceWhere(f *pb.LogFilter) (string, []any) {
 	if h := f.GetTransactionHash(); h != nil {
 		w.conditions = append(w.conditions, "r.tx_hash="+w.add(hexString(h)))
 	}
+	if s := f.GetTransactionHashes(); s != nil {
+		w.conditions = append(w.conditions, "r.tx_hash=ANY("+w.add(hashTexts(s))+"::text[])")
+		if hashBlocks != nil {
+			w.conditions = append(w.conditions, "r.block_number=ANY("+w.add(hashBlocks)+"::bigint[])")
+		}
+	}
+	if s := f.GetAnyIndexedTopic(); s != nil {
+		p := w.add(hashTexts(s))
+		w.conditions = append(w.conditions, "(r.topic1=ANY("+p+"::text[]) OR r.topic2=ANY("+p+"::text[]) OR r.topic3=ANY("+p+"::text[]))")
+	}
 	if f != nil && f.BlockNumber != nil {
 		w.conditions = append(w.conditions, "r.block_number="+w.add(int64(*f.BlockNumber)))
 	}
@@ -305,7 +331,21 @@ func matchesLog(f *pb.LogFilter, r *pb.Log) bool {
 	if f == nil {
 		return true
 	}
-	return addressMatch(f.Addresses, r.Address) && hashMatch(f.Topic0, r.Topic0) && hashMatch(f.Topic1, r.Topic1) && hashMatch(f.Topic2, r.Topic2) && hashMatch(f.Topic3, r.Topic3) && (f.TransactionHash == nil || bytes.Equal(f.TransactionHash, r.TransactionHash)) && (f.BlockNumber == nil || *f.BlockNumber == r.Key.BlockNumber)
+	return addressMatch(f.Addresses, r.Address) && hashMatch(f.Topic0, r.Topic0) && hashMatch(f.Topic1, r.Topic1) && hashMatch(f.Topic2, r.Topic2) && hashMatch(f.Topic3, r.Topic3) && (f.TransactionHash == nil || bytes.Equal(f.TransactionHash, r.TransactionHash)) && hashMatch(f.TransactionHashes, r.TransactionHash) && anyIndexedTopicMatch(f.AnyIndexedTopic, r) && (f.BlockNumber == nil || *f.BlockNumber == r.Key.BlockNumber)
+}
+
+// anyIndexedTopicMatch reports whether topic1, topic2 or topic3 is in s. An
+// absent set matches every log; an absent topic never matches a present set.
+func anyIndexedTopicMatch(s *pb.HashSet, r *pb.Log) bool {
+	if s == nil {
+		return true
+	}
+	for _, t := range [][]byte{r.Topic1, r.Topic2, r.Topic3} {
+		if t != nil && hashMatch(s, t) {
+			return true
+		}
+	}
+	return false
 }
 func validateTransfer(f *pb.TransferFilter) error {
 	if f == nil {
@@ -389,3 +429,42 @@ func matchesInternal(f *pb.InternalFilter, r *pb.InternalTransaction) bool {
 	return addressMatch(f.AnyParty, r.From, r.To) && (f.TransactionHash == nil || bytes.Equal(f.TransactionHash, r.Key.TransactionHash)) && (f.BlockNumber == nil || *f.BlockNumber == r.Key.BlockNumber)
 }
 func containsFold(s, q string) bool { return strings.Contains(strings.ToLower(s), strings.ToLower(q)) }
+
+// logSource is logSourceWhere with the transaction-hash set resolved, inside
+// this snapshot, to the retained blocks that hold those transactions. logs has
+// no tx_hash index by default; its (block_number, log_index) key then seeks
+// those blocks instead of walking the retained history. A hash with no
+// retained transaction contributes no block, so it matches no log.
+func (v *snapshot) logSource(f *pb.LogFilter) (string, []any, error) {
+	s := f.GetTransactionHashes()
+	if s == nil {
+		where, args := logSourceWhere(f, nil)
+		return where, args, nil
+	}
+	blocks := []int64{}
+	if len(s.Hashes) > 0 {
+		rows, e := v.tx.Query(v.ctx, `SELECT DISTINCT block_number FROM transactions WHERE hash=ANY($1::text[]) AND block_number BETWEEN $2 AND $3`,
+			hashTexts(s), int64(max(v.runFloor, v.history)), int64(v.anchor.BlockNumber))
+		if e != nil {
+			return "", nil, mapError(v.ctx, e)
+		}
+		for rows.Next() {
+			var n int64
+			if e = rows.Scan(&n); e != nil {
+				rows.Close()
+				return "", nil, mapError(v.ctx, e)
+			}
+			if n < 0 {
+				rows.Close()
+				return "", nil, dataError()
+			}
+			blocks = append(blocks, n)
+		}
+		rows.Close()
+		if e = rows.Err(); e != nil {
+			return "", nil, mapError(v.ctx, e)
+		}
+	}
+	where, args := logSourceWhere(f, blocks)
+	return where, args, nil
+}

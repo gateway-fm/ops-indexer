@@ -41,6 +41,10 @@ func (s *Service) GetChainView(ctx context.Context, r *pb.GetChainViewRequest) (
 	if syncing != nil {
 		out.IsSyncing = *syncing
 	}
+	if v.history > 0 {
+		t := v.prunedTime
+		out.PrunedThroughTimestamp = &t
+	}
 	if e = v.commit(); e != nil {
 		return nil, e
 	}

@@ -9,12 +9,19 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func (s *Service) count(ctx context.Context, r proto.Message, read *pb.ReadContext, q query) (*pb.CountResponse, error) {
+// count runs an exact count. prepare, when set, completes the query inside
+// the count's own snapshot before the scan.
+func (s *Service) count(ctx context.Context, r proto.Message, read *pb.ReadContext, q query, prepare func(*snapshot, *query) error) (*pb.CountResponse, error) {
 	v, e := s.begin(ctx, r, read, nil)
 	if e != nil {
 		return nil, e
 	}
 	defer v.close()
+	if prepare != nil {
+		if e = prepare(v, &q); e != nil {
+			return nil, countError(v.ctx, e)
+		}
+	}
 	q.consistency = pb.Consistency_CONSISTENCY_SNAPSHOT
 	q.aggregate = true
 	rows, p, e := v.scan(q, true)
@@ -41,7 +48,7 @@ func (s *Service) CountTransactions(ctx context.Context, r *pb.CountTransactions
 	}
 	q := query{family: "transactions", blocks: r.GetFilter().GetBlockRange(), times: r.GetFilter().GetTimeRange(), match: func(m proto.Message) bool { return matchesTx(r.Filter, m.(*pb.Transaction)) }}
 	q.where, q.args = txSourceWhere(r.GetFilter())
-	return s.count(ctx, r, r.Read, q)
+	return s.count(ctx, r, r.Read, q, nil)
 }
 func (s *Service) countTransactionsSQL(ctx context.Context, r *pb.CountTransactionsRequest) (*pb.CountResponse, error) {
 	v, err := s.begin(ctx, r, r.Read, nil)
@@ -87,8 +94,10 @@ func (s *Service) CountLogs(ctx context.Context, r *pb.CountLogsRequest) (*pb.Co
 		return nil, e
 	}
 	q := query{family: "logs", blocks: r.GetFilter().GetBlockRange(), match: func(m proto.Message) bool { return matchesLog(r.Filter, m.(*pb.Log)) }}
-	q.where, q.args = logSourceWhere(r.GetFilter())
-	return s.count(ctx, r, r.Read, q)
+	return s.count(ctx, r, r.Read, q, func(v *snapshot, q *query) (e error) {
+		q.where, q.args, e = v.logSource(r.GetFilter())
+		return e
+	})
 }
 func (s *Service) CountTokenTransfers(ctx context.Context, r *pb.CountTokenTransfersRequest) (*pb.CountResponse, error) {
 	if e := validateMessage(r); e != nil {
@@ -99,5 +108,5 @@ func (s *Service) CountTokenTransfers(ctx context.Context, r *pb.CountTokenTrans
 	}
 	q := query{family: "transfers", blocks: r.GetFilter().GetBlockRange(), match: func(m proto.Message) bool { return matchesTransfer(r.Filter, m.(*pb.TokenTransfer)) }}
 	q.where, q.args = transferSourceWhere(r.Filter)
-	return s.count(ctx, r, r.Read, q)
+	return s.count(ctx, r, r.Read, q, nil)
 }

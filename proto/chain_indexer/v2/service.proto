@@ -28,6 +28,13 @@ service IndexerService {
   rpc CountTokenTransfers(CountTokenTransfersRequest) returns (CountResponse);
   rpc BatchCountCurrent(BatchCountCurrentRequest) returns (BatchCountCurrentResponse);
   rpc Search(SearchRequest) returns (SearchResponse);
+  rpc GetTransactionHistory(GetTransactionHistoryRequest) returns (GetTransactionHistoryResponse);
+  rpc GetChainStats(GetChainStatsRequest) returns (GetChainStatsResponse);
+  rpc GetDailyStats(GetDailyStatsRequest) returns (GetDailyStatsResponse);
+  rpc GetGasPrices(GetGasPricesRequest) returns (GetGasPricesResponse);
+  rpc GetOPDeposit(GetOPDepositRequest) returns (GetOPDepositResponse);
+  rpc ListOPDeposits(ListOPDepositsRequest) returns (ListOPDepositsResponse);
+  rpc ListTokenInventory(ListTokenInventoryRequest) returns (ListTokenInventoryResponse);
 }
 // A finite source observation, never a consumer authorization decision. Every
 // selector requires a present, sorted, unique address set (empty matches none).
@@ -53,6 +60,9 @@ message GetChainViewResponse {
   bool is_syncing = 9;
   uint64 lowest_indexed = 10;
   bool backfill_complete = 11;
+  // Timestamp of the newest pruned block; present once pruning started. An
+  // exact time-window aggregate must start strictly after it.
+  optional uint64 pruned_through_timestamp = 12;
 }
 message GetBlockRequest { ReadContext read = 1; oneof selector { uint64 number = 2; bytes hash = 3; } }
 message GetBlockResponse { PageInfo page = 1; Block block = 2; Source source = 3; }
@@ -97,3 +107,51 @@ message CountTokenTransfersRequest { ReadContext read = 1; TransferFilter filter
 message CountResponse { PageInfo page = 1; uint64 count = 2; }
 message SearchRequest { ReadContext read = 1; PageRequest page = 2; string query = 3; SearchKindSet kinds = 4; }
 message SearchResponse { PageInfo page = 1; repeated SearchResult results = 2; }
+// Transaction counts per time bucket. time_range is required with both ends;
+// the filter must not carry its own block or time range. Buckets run from the
+// one containing from_timestamp to the one containing min(to_timestamp, read
+// anchor timestamp), zero-filled, at most 1000 after that clipping.
+// Unfiltered DAY and WEEK come from the stored daily statistics: whole UTC
+// days, CURRENT, pruned days included. Otherwise the counts are exact
+// SNAPSHOT aggregates over at most 250000 examined rows (blocks without a
+// filter, matching transactions with one; a filter on any_party,
+// destinations or transaction_types uses the 20000-row scan budget), and
+// COUNT_BUDGET_EXCEEDED past that.
+message GetTransactionHistoryRequest { ReadContext read = 1; TimeRange time_range = 2; TimeBucket bucket = 3; TransactionFilter filter = 4; }
+message GetTransactionHistoryResponse { PageInfo page = 1; repeated HistoryBucket buckets = 2; }
+// Network-wide ingest counters. They include pruned history and are CURRENT.
+message GetChainStatsRequest { ReadContext read = 1; }
+message GetChainStatsResponse {
+  PageInfo page = 1;
+  uint64 total_blocks = 2;
+  uint64 total_transactions = 3;
+  uint64 total_addresses = 4;
+  uint64 total_tokens = 5;
+  // Mean seconds between the newest (at most 100) retained blocks at the anchor.
+  optional double average_block_time = 6;
+  // False while a stats backfill is still counting history below the index run.
+  bool stats_complete = 7;
+  optional uint64 stats_backfilled_through_block = 8;
+}
+// Inclusive UTC dates, YYYY-MM-DD, at most 3660 days.
+message GetDailyStatsRequest { ReadContext read = 1; string from_date = 2; string to_date = 3; }
+message GetDailyStatsResponse { PageInfo page = 1; repeated DailyStats days = 2; }
+// Percentiles 25/50/75 of the non-zero gas prices among the newest
+// sample_size retained transactions at the anchor (0 selects the maximum,
+// 10000). base_fee_per_gas is the anchor block's.
+message GetGasPricesRequest { ReadContext read = 1; uint32 sample_size = 2; }
+message GetGasPricesResponse {
+  PageInfo page = 1;
+  optional string slow = 2;
+  optional string normal = 3;
+  optional string fast = 4;
+  optional string base_fee_per_gas = 5;
+  uint64 sampled_prices = 6;
+}
+message GetOPDepositRequest { ReadContext read = 1; bytes l2_transaction_hash = 2; }
+message GetOPDepositResponse { PageInfo page = 1; OPDeposit deposit = 2; }
+// One L1 transaction can carry several deposits; filter by its hash here.
+message ListOPDepositsRequest { ReadContext read = 1; PageRequest page = 2; AddressSet l1_origins = 3; BlockRange l1_block_range = 4; optional bytes l1_transaction_hash = 5; }
+message ListOPDepositsResponse { PageInfo page = 1; repeated OPDeposit deposits = 2; }
+message ListTokenInventoryRequest { ReadContext read = 1; PageRequest page = 2; bytes token_address = 3; optional string token_id = 4; }
+message ListTokenInventoryResponse { PageInfo page = 1; repeated InventoryItem items = 2; }

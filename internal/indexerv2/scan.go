@@ -22,6 +22,9 @@ type query struct {
 	where       string
 	args        []any
 	retain      bool
+	// countBudget makes a retained count fail like an unretained one: over
+	// the row budget or past the statement timeout it is COUNT_BUDGET_EXCEEDED.
+	countBudget bool
 	aggregate   bool
 	searchKind  pb.SearchKind
 	onScanned   func(*pb.Key)
@@ -92,6 +95,18 @@ func keyValues(f string, k *pb.Key) ([]any, error) {
 			return bad()
 		}
 		return []any{x.Balance, hexString(x.Address)}, nil
+	case "deposits":
+		x := k.GetDeposit()
+		if x == nil || !block(x.L1BlockNumber) || len(x.L2TransactionHash) != 32 {
+			return bad()
+		}
+		return []any{int64(x.L1BlockNumber), hexString(x.L2TransactionHash)}, nil
+	case "inventory":
+		x := k.GetInventory()
+		if x == nil || len(x.TokenAddress) != 20 || !canonicalUint256(x.TokenId) {
+			return bad()
+		}
+		return []any{hexString(x.TokenAddress), x.TokenId}, nil
 	}
 	return bad()
 }
@@ -128,7 +143,7 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 	where := []string{}
 	args := []any{}
 	add := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
-	historical := q.family != "addresses" && q.family != "balances" && q.family != "holders"
+	historical := q.family != "addresses" && q.family != "balances" && q.family != "holders" && q.family != "deposits" && q.family != "inventory"
 	if historical {
 		col := "r.block_number"
 		if q.family == "blocks" {
@@ -211,7 +226,7 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 			}
 			if scanned >= maxRows || s.scanned >= maxRows {
 				if count {
-					if q.retain {
+					if q.retain && !q.countBudget {
 						return read, true, budget()
 					}
 					return read, true, failureCount()
@@ -257,7 +272,7 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 		sql, a := statement(kv, limit)
 		rows, e := s.tx.Query(s.ctx, sql, a...)
 		if e != nil {
-			if count && !q.retain {
+			if count && (!q.retain || q.countBudget) {
 				return nil, nil, countError(s.ctx, e)
 			}
 			return nil, nil, mapError(s.ctx, e)
@@ -270,7 +285,7 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 			return nil, nil, ferr
 		}
 		if e = rows.Err(); e != nil {
-			if count && !q.retain {
+			if count && (!q.retain || q.countBudget) {
 				return nil, nil, countError(s.ctx, e)
 			}
 			return nil, nil, mapError(s.ctx, e)
