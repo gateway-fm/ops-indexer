@@ -291,3 +291,29 @@ func TestFoldBranches(t *testing.T) {
 	q.foldBranches()
 	require.Equal(t, "(a OR b)", q.where)
 }
+
+// A count reads its rows in one statement that joins their blocks inside the
+// scan, with an any_party filter's branches folded into one OR. Joined after
+// a page, as a page's few rows are, thousands of counted rows made the planner
+// hash or merge the whole blocks table.
+func TestCountJoinsBlocksInsideOneStatement(t *testing.T) {
+	pool := migratedPool(t)
+	seedBranchChain(t, pool)
+	f := &pb.TransactionFilter{AnyParty: &pb.AddressSet{Addresses: [][]byte{branchAddr(1), branchAddr(3)}}}
+	match := func(m proto.Message) bool { return matchesTx(f, m.(*pb.Transaction)) }
+	list := query{family: "transactions", match: match}
+	list.where, list.branches, list.args = txSourceQuery(f)
+	want := pageAll(t, pool, list, 100, pb.Order_ORDER_DESCENDING)
+	require.NotEmpty(t, want)
+
+	rec := &statementTx{}
+	v := snapshotOn(t, pool, func(tx pgx.Tx) pgx.Tx { rec.Tx = tx; return rec }, 300)
+	count := query{family: "transactions", aggregate: true, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT, match: match}
+	count.where, count.branches, count.args = txSourceQuery(f)
+	rows, _, err := v.scan(count, true)
+	require.NoError(t, err)
+	require.Len(t, rows, len(want))
+	require.Len(t, rec.sql, 1)
+	require.NotContains(t, rec.sql[0], "UNION")
+	require.Contains(t, rec.sql[0], "FROM transactions r JOIN blocks b ON b.number=r.block_number WHERE")
+}

@@ -218,6 +218,14 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 	if q.family == "holders" {
 		where = append(where, "r.balance>0")
 	}
+	if count {
+		// A count reads every matching row up to its budget, in one statement
+		// that joins the blocks inside the scan, where the planner can join
+		// thousands of rows any way it likes, and with its branches folded into
+		// one OR. The ordered branches and the join after the page serve the
+		// few rows of a page.
+		q.foldBranches()
+	}
 	branches := append([]string(nil), q.branches...)
 	if q.where != "" || len(branches) > 0 {
 		for i, v := range q.args {
@@ -302,6 +310,9 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 			w = []string{"TRUE"}
 		}
 		order := " ORDER BY " + strings.Join(ordering, ",") + fmt.Sprintf(" LIMIT %d", limit)
+		if count && d.join != "" {
+			return "SELECT " + d.columns + " FROM " + d.table + " " + d.join + " WHERE " + strings.Join(w, " AND ") + order, a
+		}
 		if d.join == "" && len(branches) == 0 {
 			return "SELECT " + d.columns + " FROM " + d.table + " WHERE " + strings.Join(w, " AND ") + order, a
 		}
