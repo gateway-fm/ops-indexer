@@ -319,3 +319,30 @@ func TestSnapshotReadsWithoutJIT(t *testing.T) {
 	require.NoError(t, v.tx.QueryRow(v.ctx, `SELECT current_setting('jit')`).Scan(&jit))
 	require.Equal(t, "off", jit)
 }
+
+// contracts and tokens are not partitioned and never pruned: rows lie below
+// the lowest stored block, so neither bound may be written +0, which would
+// walk the block index past the range (to the 3 s timeout on a long chain).
+func TestUnpartitionedFamiliesKeepBothBoundsPlain(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	_, err := pool.Exec(ctx, `INSERT INTO contracts(address,bytecode,creator,creation_tx,block_number)
+ SELECT '0xcd'||lpad(to_hex(i),38,'0'),'0x60','0xaaa0000000000000000000000000000000000001','0x'||lpad(to_hex(i),64,'0'),i FROM generate_series(1,1000) i;
+ INSERT INTO tokens(address,symbol,name,decimals,token_type,total_supply,holder_count,transfer_count,block_number)
+ SELECT '0xcd'||lpad(to_hex(i),38,'0'),'T','T',18,'ERC20',1,1,1,i FROM generate_series(1,1000) i`)
+	require.NoError(t, err)
+	u := func(v uint64) *uint64 { return &v }
+	for _, family := range []string{"contracts", "tokens"} {
+		for _, order := range []pb.Order{pb.Order_ORDER_DESCENDING, pb.Order_ORDER_ASCENDING} {
+			rec := &statementTx{}
+			v := snapshotOn(t, pool, func(tx pgx.Tx) pgx.Tx { rec.Tx = tx; return rec }, 1000)
+			// A pruned history: the lowest stored block is 500, the range
+			// [500, 700] starts at it and ends below the head.
+			v.head, v.lowest, v.history = 1000, 500, 500
+			rows, _, err := v.scan(query{family: family, blocks: &pb.BlockRange{ToBlock: u(700)}, page: &pb.PageRequest{PageSize: 10, Order: order}, consistency: pb.Consistency_CONSISTENCY_CURRENT}, false)
+			require.NoError(t, err)
+			require.Len(t, rows, 10)
+			require.NotContains(t, rec.sql[0], "+0", "%s %v", family, order)
+		}
+	}
+}

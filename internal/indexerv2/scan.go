@@ -203,7 +203,15 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 		// cached plan. (Planned for its values on every call instead, such a
 		// statement often chose an ordered index scan that its LIMIT then
 		// read far past.)
-		lowFree, highFree := from <= s.lowest, to >= s.head
+		//
+		// Only the partitioned history families qualify: contracts and tokens
+		// are one table each, never pruned, with rows below the lowest block.
+		// The lowest block is the blocks table's; retention detaches blocks
+		// first, so a fact partition whose detach failed stays below it until
+		// the next pass, and its rows are then filtered one by one: at most
+		// one partition's.
+		partitioned := q.family == "blocks" || q.family == "transactions" || q.family == "logs" || q.family == "transfers" || q.family == "internals"
+		lowFree, highFree := partitioned && from <= s.lowest, partitioned && to >= s.head
 		low, high := col+">=", col+"<="
 		switch {
 		case lowFree && (asc || !highFree):
