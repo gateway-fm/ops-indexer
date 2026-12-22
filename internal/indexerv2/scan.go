@@ -130,10 +130,6 @@ func keyValues(f string, k *pb.Key) ([]any, error) {
 	return bad()
 }
 
-// plannedBounds plans a scan whose two block bounds both prune for its own
-// values on every call (see snapshot.scan).
-var plannedBounds = true
-
 func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, error) {
 	if s.effectiveRange != nil {
 		q.blocks = s.effectiveRange
@@ -184,8 +180,6 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 	add := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
 	historical := q.family != "addresses" && q.family != "balances" && q.family != "holders" && q.family != "deposits" && q.family != "inventory"
 	asc := q.page.GetOrder() == pb.Order_ORDER_ASCENDING
-	// planned marks a statement planned for its own values on every call.
-	planned := false
 	if historical && q.anyBlock {
 		// A hash lookup reads every partition's hash key; its bounds, written
 		// col+0, drop the rows outside the range before they are decoded.
@@ -202,7 +196,10 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 		// or at or above the head: two parameter bounds are paired into a
 		// range, which a cached plan estimates at 0.5% of the table, and that
 		// plan then sorts every row of a busy address. Where both bounds cut
-		// rows off, both prune, and the statement is planned for its values.
+		// rows off, both prune; the statement is distinct text, with its own
+		// cached plan. (Planned for its values on every call instead, such a
+		// statement often chose an ordered index scan that its LIMIT then
+		// read far past.)
 		lowFree, highFree := from <= s.lowest, to >= s.head
 		low, high := col+">=", col+"<="
 		switch {
@@ -210,8 +207,6 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 			low = col + "+0>="
 		case highFree:
 			high = col + "+0<="
-		default:
-			planned = plannedBounds
 		}
 		where = append(where, low+add(int64(from)), high+add(int64(to)))
 	}
@@ -406,9 +401,6 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 	}
 	for {
 		sql, a := statement(kv, limit)
-		if planned {
-			a = append([]any{pgx.QueryExecModeCacheDescribe}, a...)
-		}
 		rows, e := s.tx.Query(s.ctx, sql, a...)
 		if e != nil {
 			if count && !q.retain {

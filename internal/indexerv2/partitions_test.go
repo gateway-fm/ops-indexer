@@ -193,10 +193,9 @@ func TestScanReadsOnlyThePartitionsOfItsRange(t *testing.T) {
 		require.NotEmpty(t, rows, "%s %s %v matched nothing", r.name, r.family, r.order)
 		require.Len(t, rec.sql, 1)
 		args := rec.args[0]
-		if len(args) > 0 {
-			if _, ok := args[0].(pgx.QueryExecMode); ok {
-				args = args[1:]
-			}
+		for _, a := range args {
+			_, mode := a.(pgx.QueryExecMode)
+			require.False(t, mode, "%s %s %v is planned per call, not from the statement cache", r.name, r.family, r.order)
 		}
 		table := map[string]string{"blocks": "blocks", "transactions": "transactions", "logs": "logs", "transfers": "token_transfers", "internals": "internal_transactions"}[r.family]
 		parts := scannedPartitions(t, pool, table, rec.sql[0], args)
