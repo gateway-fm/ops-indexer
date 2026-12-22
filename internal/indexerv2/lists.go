@@ -65,7 +65,7 @@ func (s *Service) ListTransactions(ctx context.Context, r *pb.ListTransactionsRe
 	if q.window, small, e = v.windowFor("tx_count", r.Page, r.GetFilter().GetAnyParty(), r.GetFilter().GetFrom(), r.GetFilter().GetTo(), r.GetFilter().GetMatchAny().GetFrom(), r.GetFilter().GetMatchAny().GetTo()); e != nil {
 		return nil, e
 	}
-	if small {
+	if txReadsFew(r.GetFilter(), small) {
 		q.readFew()
 	}
 	rows, p, e := v.scan(q, false)
@@ -329,4 +329,13 @@ func (s *Service) ListHolders(ctx context.Context, r *pb.ListHoldersRequest) (*p
 		return nil, e
 	}
 	return out, nil
+}
+
+// txReadsFew reports whether a transaction list reads its rows as few
+// (query.readFew): windowFor counted at most windowMinRows for its address
+// sets (small), and no alternative of the filter admits rows that count
+// leaves out. any_party does: its SQL also admits every contract creation,
+// which the folded statement would read and sort in full.
+func txReadsFew(f *pb.TransactionFilter, small bool) bool {
+	return small && f.GetAnyParty() == nil
 }

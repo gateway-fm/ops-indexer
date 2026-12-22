@@ -348,3 +348,14 @@ func TestFewRowsSortAllOfThem(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, rec.sql[0], "ORDER BY r.block_number+0 DESC,r.tx_index DESC")
 }
+
+// A transaction any_party filter also admits every contract creation (its
+// SQL has r.to_address IS NULL), which windowFor's count of the address set
+// leaves out. Its few-row read keeps the creations as their own ordered
+// branch instead of sorting every creation in the range.
+func TestAnyPartyKeepsItsCreationBranch(t *testing.T) {
+	require.False(t, txReadsFew(&pb.TransactionFilter{AnyParty: &pb.AddressSet{Addresses: [][]byte{branchAddr(1)}}}, true))
+	require.False(t, txReadsFew(&pb.TransactionFilter{MatchAny: &pb.TransactionMatchAny{From: &pb.AddressSet{Addresses: [][]byte{branchAddr(1)}}}}, false))
+	require.True(t, txReadsFew(&pb.TransactionFilter{MatchAny: &pb.TransactionMatchAny{From: &pb.AddressSet{Addresses: [][]byte{branchAddr(1)}}}}, true))
+	require.True(t, txReadsFew(&pb.TransactionFilter{From: &pb.AddressSet{Addresses: [][]byte{branchAddr(1)}}}, true))
+}
