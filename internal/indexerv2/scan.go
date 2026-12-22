@@ -25,8 +25,11 @@ type query struct {
 	// limited, and merges them: an OR read as one bitmap would collect every
 	// matching row of the whole history before sorting out a page.
 	branches []string
-	args     []any
-	retain   bool
+	// window marks a filter whose rows no index returns in block order (an
+	// address set of more than one address); a page then reads block windows.
+	window bool
+	args   []any
+	retain bool
 	// countBudget makes a retained count fail like an unretained one: over
 	// the row budget or past the statement timeout it is COUNT_BUDGET_EXCEEDED.
 	countBudget bool
@@ -184,10 +187,50 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 			ordering[i] = o + " ASC"
 		}
 	}
+	// A windowed scan reads an address set's rows, which no index returns in
+	// block order, a block window at a time, newest first (oldest first when
+	// ascending), widening it until the page fills or the range ends. A page of
+	// a busy set then sorts the rows of its recent blocks, not of the whole
+	// history.
+	windowed := q.window && !count && historical && d.order[0] == "r.block_number"
+	edge, width := to, scanWindowBlocks
+	if asc {
+		edge = from
+	}
+	if windowed && kv != nil {
+		if n, ok := kv[0].(int64); ok && n >= 0 {
+			edge = min(max(uint64(n), from), to)
+		}
+	}
+	if asc {
+		edge = min(to, edge+min(width-1, to-edge))
+	} else {
+		edge = max(from, edge-min(width-1, edge-from))
+	}
+	widen := func() bool {
+		if asc && edge >= to || !asc && edge <= from {
+			return false
+		}
+		width *= 2
+		if asc {
+			edge += min(width, to-edge)
+		} else {
+			edge -= min(width, edge-from)
+		}
+		return true
+	}
 	// statement reads at most limit rows after the key values kv.
 	statement := func(kv []any, limit int) (string, []any) {
 		w := append([]string(nil), where...)
 		a := append([]any(nil), args...)
+		if windowed {
+			a = append(a, int64(edge))
+			if asc {
+				w = append(w, fmt.Sprintf("r.block_number<=$%d", len(a)))
+			} else {
+				w = append(w, fmt.Sprintf("r.block_number>=$%d", len(a)))
+			}
+		}
 		if kv != nil {
 			ps := make([]string, len(kv))
 			for i, v := range kv {
@@ -323,18 +366,29 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 			}
 			return nil, nil, mapError(s.ctx, e)
 		}
-		if stop || read < limit {
+		if stop {
 			break
 		}
-		if kv, e = position(last); e != nil {
-			return nil, nil, e
-		}
-		if grow {
+		if read < limit {
+			// The window is exhausted: widen it toward the end of the range,
+			// or stop when it already reaches it.
+			if !windowed || !widen() {
+				break
+			}
+		} else if grow {
 			limit = min(limit*2, scanMaxBatch)
+		}
+		if last != nil {
+			if kv, e = position(last); e != nil {
+				return nil, nil, e
+			}
 		}
 	}
 	return found, p, nil
 }
+
+// scanWindowBlocks is the first block window of a windowed scan.
+var scanWindowBlocks uint64 = 1 << 14
 
 // scanFirstBatch and scanMaxBatch bound the keyset batches of a page whose
 // predicates are partly checked in Go.

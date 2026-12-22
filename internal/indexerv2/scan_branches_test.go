@@ -90,9 +90,9 @@ func factKey(m proto.Message) string {
 	return fmt.Sprintf("%T", m)
 }
 
-// A filter read as ordered, limited branches (RD-1721) returns exactly the
-// pages of the same filter read as one OR statement: same rows, same order,
-// each row once, at every page size and in both orders.
+// A filter read as ordered, limited branches, and in block windows (RD-1721),
+// returns exactly the pages of the same filter read as one OR statement: same
+// rows, same order, each row once, at every page size and in both orders.
 func TestScanBranchesReturnTheSamePages(t *testing.T) {
 	pool := migratedPool(t)
 	seedBranchChain(t, pool)
@@ -156,8 +156,14 @@ func assertSamePages(t *testing.T, pool *pgxpool.Pool, ref, got query) {
 			require.False(t, seen[k], "reference repeats %s", k)
 			seen[k] = true
 		}
-		for _, size := range []int32{1, 7, 100} {
-			require.Equal(t, want, pageAll(t, pool, got, size, order), "order %v, page size %d", order, size)
+		// Windowed too, in windows of 1 and 7 blocks that double, so pages
+		// start, continue and end inside and across windows.
+		defer func(w uint64) { scanWindowBlocks = w }(scanWindowBlocks)
+		for _, window := range []uint64{0, 1, 7} {
+			got.window, scanWindowBlocks = window > 0, max(window, 1)
+			for _, size := range []int32{1, 7, 100} {
+				require.Equal(t, want, pageAll(t, pool, got, size, order), "order %v, page size %d, window %d", order, size, window)
+			}
 		}
 	}
 }

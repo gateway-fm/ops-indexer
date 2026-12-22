@@ -183,6 +183,18 @@ func txSourceWhere(f *pb.TransactionFilter) (string, []any) {
 	return w.where()
 }
 
+// addressSets reports whether any of the sets holds more than one address:
+// no index returns such a set's rows in block order, so a page reads block
+// windows (query.window).
+func addressSets(sets ...*pb.AddressSet) bool {
+	for _, s := range sets {
+		if len(s.GetAddresses()) > 1 {
+			return true
+		}
+	}
+	return false
+}
+
 // scanAddresses is col=ANY(set), or col=value for a single address: with an
 // equality the (col, block_number) index reads in block order, so a page stops
 // after its rows instead of sorting every row of the address's history.
