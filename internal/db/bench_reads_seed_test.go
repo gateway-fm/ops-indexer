@@ -5,8 +5,11 @@ package db
 // like a long-running deployment, with V2-valid hashes and addresses. It runs
 // only when READ_BENCH_DATABASE_URL is set, and writes to that database.
 //
-//	READ_BENCH_DATABASE_URL  a disposable database (it is migrated and written)
-//	READ_BENCH_TXS           the target transaction count (default 1,000,000)
+//	READ_BENCH_DATABASE_URL         a disposable database (it is migrated and written)
+//	READ_BENCH_TXS                  the target transaction count (default 1,000,000)
+//	READ_BENCH_TXS_PER_BLOCK        transactions per block (default 3)
+//	READ_BENCH_BLOCKS_PER_SECOND    2 for a chain at two blocks a second; default one
+//	                                block every two seconds
 //
 // The layout is fixed so scale points stay comparable:
 //   - 30,000-block range partitions, created ahead before any row is written;
@@ -32,7 +35,6 @@ import (
 
 const (
 	readBenchPartitionBlocks = 30000
-	readBenchTxsPerBlock     = 3
 )
 
 // Address and hash expressions shared by every statement, as SQL.
@@ -49,13 +51,23 @@ func TestReadBenchSeed(t *testing.T) {
 	if dsn == "" {
 		t.Skip("READ_BENCH_DATABASE_URL is not set")
 	}
+	var err error
 	target := 1_000_000
 	if v := os.Getenv("READ_BENCH_TXS"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < readBenchTxsPerBlock*readBenchPartitionBlocks {
-			t.Fatalf("READ_BENCH_TXS must be at least one partition of transactions (%d)", readBenchTxsPerBlock*readBenchPartitionBlocks)
+		if target, err = strconv.Atoi(v); err != nil || target < 1 {
+			t.Fatal("READ_BENCH_TXS must be positive")
 		}
-		target = n
+	}
+	readBenchTxsPerBlock := 3
+	if v := os.Getenv("READ_BENCH_TXS_PER_BLOCK"); v != "" {
+		if readBenchTxsPerBlock, err = strconv.Atoi(v); err != nil || readBenchTxsPerBlock < 1 {
+			t.Fatal("READ_BENCH_TXS_PER_BLOCK must be positive")
+		}
+	}
+	// Block n is at origin + n*tsMul/tsDiv seconds.
+	tsMul, tsDiv := int64(2), int64(1)
+	if os.Getenv("READ_BENCH_BLOCKS_PER_SECOND") == "2" {
+		tsMul, tsDiv = 1, 2
 	}
 	ctx := context.Background()
 	d, err := New(dsn)
@@ -82,10 +94,10 @@ func TestReadBenchSeed(t *testing.T) {
 	// Whole partitions only, so every scale point ends on a partition boundary.
 	want = (want + readBenchPartitionBlocks - 1) / readBenchPartitionBlocks * readBenchPartitionBlocks
 	if origin == 0 {
-		// Block n is at origin + 2n, and the newest block about now: V1's
+		// Block n is at origin + n*tsMul/tsDiv, the newest about now: V1's
 		// DAY/WEEK history reads the last 30 days of wall-clock time. A later
 		// top-up extends past now; seed a new database per scale point instead.
-		origin = time.Now().Unix() - 2*want
+		origin = time.Now().Unix() - want*tsMul/tsDiv
 		exec(`INSERT INTO read_bench_seed VALUES (1, 0, $1)`, origin)
 	}
 	if have >= want {
@@ -93,7 +105,7 @@ func TestReadBenchSeed(t *testing.T) {
 		// current-state tables for it below.
 		want = have
 	}
-	pool := int64(want * readBenchTxsPerBlock / 10) // one address per ten transactions
+	pool := want * int64(readBenchTxsPerBlock) / 10 // one address per ten transactions
 	if pool < 10000 {
 		pool = 10000
 	}
@@ -139,15 +151,15 @@ func TestReadBenchSeed(t *testing.T) {
 			}
 		}
 		run(`INSERT INTO blocks(number,hash,parent_hash,timestamp,gas_used,gas_limit,base_fee_per_gas,transaction_count,miner,extra_data,state_root,transactions_root,receipts_root)
-			SELECT n, '0x' || lpad(to_hex(n + 4096), 64, '0'), '0x' || lpad(to_hex(n + 4095), 64, '0'), $3 + 2 * n,
+			SELECT n, '0x' || lpad(to_hex(n + 4096), 64, '0'), '0x' || lpad(to_hex(n + 4095), 64, '0'), $3 + n * $5 / $6,
 			       21000 * $4, 30000000, 7, $4, '0x' || repeat('0', 40), '0x', '0x' || repeat('0', 64), '0x' || repeat('0', 64), '0x' || repeat('0', 64)
-			FROM generate_series($1::bigint, $2::bigint) n`, lo, hi, origin, readBenchTxsPerBlock)
+			FROM generate_series($1::bigint, $2::bigint) n`, lo, hi, origin, readBenchTxsPerBlock, tsMul, tsDiv)
 		// One row per transaction with every derived value, read by the inserts below.
 		run(`CREATE TEMP TABLE rb_chunk ON COMMIT DROP AS
-			SELECT i, n, k, '0x' || md5('t' || i) || md5('u' || i) AS hash, $3 + 2 * n AS ts,
+			SELECT i, n, k, '0x' || md5('t' || i) || md5('u' || i) AS hash, $3 + n * $5 / $6 AS ts,
 			       hashint8(i) & 2147483647 AS h, hashint8(i + 1000000007) & 2147483647 AS h2
 			FROM generate_series($1::bigint, $2::bigint) n, generate_series(0, $4 - 1) k, LATERAL (SELECT (n - 1) * $4 + k AS i) x`,
-			lo, hi, origin, readBenchTxsPerBlock)
+			lo, hi, origin, readBenchTxsPerBlock, tsMul, tsDiv)
 		run(fmt.Sprintf(`ALTER TABLE rb_chunk ADD COLUMN sender text, ADD COLUMN recipient text, ADD COLUMN transfer_to text;
 			UPDATE rb_chunk SET
 			  sender = CASE WHEN i %% 100 IN (0, 3) THEN %s ELSE %s END,
@@ -184,17 +196,25 @@ func TestReadBenchSeed(t *testing.T) {
 
 	// Current-state tables, rewritten at every scale point.
 	exec(`TRUNCATE address_stats, tokens, token_balances_current, contracts, nft_tokens, daily_stats, chain_counters`)
-	exec(fmt.Sprintf(`INSERT INTO address_stats(address,tx_count,internal_tx_count,token_transfer_count,first_seen,last_seen,is_contract,sent_count)
-		SELECT %s, 30 + j %% 50, j %% 7, j %% 5, 1, $1, false, 15 + j %% 25 FROM generate_series(0, $2 - 1) j`, rbEOAOf("j")), want, pool)
-	exec(fmt.Sprintf(`INSERT INTO address_stats(address,tx_count,internal_tx_count,token_transfer_count,first_seen,last_seen,is_contract)
-		SELECT %s, $1 / 50, $1 / 100, $1 / 125, 1, $1, true FROM generate_series(0, 49) c`, rbContractOf("c")), want*readBenchTxsPerBlock)
-	exec(fmt.Sprintf(`UPDATE address_stats SET tx_count = $1 / 50, sent_count = $1 / 50 WHERE address = %s`, hot), want*readBenchTxsPerBlock)
+	// Each address's counts as ingest keeps them: transactions it sent or
+	// received, internal calls and token transfers it took part in. V2 sizes
+	// a filtered page's first block window from them.
+	exec(`INSERT INTO address_stats(address,tx_count,sent_count,internal_tx_count,token_transfer_count,first_seen,last_seen,is_contract)
+		SELECT a, sum(tx), sum(sent), sum(itx), sum(tt), 1, $1, false FROM (
+			SELECT from_address AS a, 1 AS tx, 1 AS sent, 0 AS itx, 0 AS tt FROM transactions
+			UNION ALL SELECT to_address, 1, 0, 0, 0 FROM transactions WHERE to_address IS NOT NULL AND to_address <> from_address
+			UNION ALL SELECT from_address, 0, 0, 1, 0 FROM internal_transactions
+			UNION ALL SELECT to_address, 0, 0, 1, 0 FROM internal_transactions WHERE to_address IS NOT NULL AND to_address <> from_address
+			UNION ALL SELECT from_address, 0, 0, 0, 1 FROM token_transfers
+			UNION ALL SELECT to_address, 0, 0, 0, 1 FROM token_transfers WHERE to_address <> from_address
+		) x GROUP BY a`, want)
+	exec(fmt.Sprintf(`UPDATE address_stats SET is_contract = true WHERE address IN (SELECT %s FROM generate_series(0, 49) c)`, rbContractOf("c")))
 	exec(fmt.Sprintf(`INSERT INTO contracts(address,bytecode,creator,creation_tx,block_number,is_verified)
 		SELECT %s, '0x6080', %s, '0x' || md5('t' || c) || md5('u' || c), 1, c %% 2 = 0 FROM generate_series(0, 49) c`, rbContractOf("c"), rbEOAOf("1")))
 	exec(fmt.Sprintf(`INSERT INTO tokens(address,symbol,name,decimals,token_type,total_supply,holder_count,transfer_count,block_number)
 		SELECT %s, 'T' || c, 'Token ' || c, 18, CASE WHEN c = 5 THEN 'ERC721' ELSE 'ERC20' END, 1000000000,
 		       CASE WHEN c = 0 THEN 50000 WHEN c = 5 THEN 20000 ELSE 1000 END, $1 / 125, 1
-		FROM generate_series(0, 5) c`, rbContractOf("c")), want*readBenchTxsPerBlock)
+		FROM generate_series(0, 5) c`, rbContractOf("c")), want*int64(readBenchTxsPerBlock))
 	exec(fmt.Sprintf(`INSERT INTO token_balances_current(token_address,address,balance,block_number)
 		SELECT %s, %s, 1 + (hashint8(j) & 2147483647) %% 1000000, 1 FROM generate_series(0, 49999) j`, rbContractOf("0"), rbEOAOf("j")))
 	exec(fmt.Sprintf(`INSERT INTO token_balances_current(token_address,address,balance,block_number)
@@ -209,7 +229,7 @@ func TestReadBenchSeed(t *testing.T) {
 		GROUP BY day`)
 	exec(`INSERT INTO chain_counters(name, count) VALUES
 		('blocks_total', $1 + 1), ('transactions_total', $2), ('addresses_total', (SELECT count(*) FROM address_stats)), ('tokens_total', 6)`,
-		want, want*readBenchTxsPerBlock)
+		want, want*int64(readBenchTxsPerBlock))
 	exec(`UPDATE indexer_block_coverage SET highest = $1, revision = gen_random_uuid() WHERE id = 1`, want)
 	exec(`ANALYZE`)
 	var partitions int
@@ -217,5 +237,5 @@ func TestReadBenchSeed(t *testing.T) {
 	var size int64
 	_ = d.pool.QueryRow(ctx, `SELECT pg_database_size(current_database())`).Scan(&size)
 	t.Logf("seeded to block %d (%d transactions, %d transaction partitions, %d MiB) in %s",
-		want, want*readBenchTxsPerBlock, partitions, size>>20, time.Since(start).Round(time.Second))
+		want, want*int64(readBenchTxsPerBlock), partitions, size>>20, time.Since(start).Round(time.Second))
 }

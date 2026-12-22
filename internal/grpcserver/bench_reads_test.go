@@ -201,6 +201,10 @@ func BenchmarkReadPaths(b *testing.B) {
 				Range: &indexerv1.TimeRange{Start: timestamppb.New(time.Unix(int64(*tr.FromTimestamp), 0)), End: timestamppb.New(time.Unix(int64(*tr.ToTimestamp)+1, 0))}})
 			return nonEmpty(len(r.GetBuckets()), e)
 		}},
+		{"v1/tx-history-7d-hour", func(c context.Context) error {
+			r, e := v1.GetTransactionHistory(c, &indexerv1.GetTransactionHistoryRequest{Bucket: indexerv1.TimeBucket_TIME_BUCKET_HOUR})
+			return nonEmpty(len(r.GetBuckets()), e)
+		}},
 		{"v1/gas-prices", func(c context.Context) error {
 			r, e := v1.GetGasPrices(c, &indexerv1.GetGasPricesRequest{})
 			return nonEmpty(len(r.GetNormal().GetValue()), e)
