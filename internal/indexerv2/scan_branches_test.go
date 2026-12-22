@@ -246,7 +246,7 @@ func TestHashBlocksMatchesOneStatement(t *testing.T) {
 func TestWindowForSizesFromStoredCounts(t *testing.T) {
 	pool := migratedPool(t)
 	ctx := context.Background()
-	_, err := pool.Exec(ctx, `INSERT INTO address_stats(address, tx_count) VALUES ($1, 300000), ($2, 10)`, hexString(branchAddr(1)), hexString(branchAddr(2)))
+	_, err := pool.Exec(ctx, `INSERT INTO address_stats(address, tx_count) VALUES ($1, 300000), ($2, 10), ($3, 2000), ($4, 2001)`, hexString(branchAddr(1)), hexString(branchAddr(2)), hexString(branchAddr(3)), hexString(branchAddr(4)))
 	require.NoError(t, err)
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	require.NoError(t, err)
@@ -264,6 +264,14 @@ func TestWindowForSizesFromStoredCounts(t *testing.T) {
 	none, err := s.windowFor("tx_count", nil, nil, nil)
 	require.NoError(t, err)
 	require.Zero(t, none)
+	// At most windowMinRows rows read unwindowed, however dense.
+	small, err := s.windowFor("tx_count", nil, &pb.AddressSet{Addresses: [][]byte{branchAddr(3)}})
+	require.NoError(t, err)
+	require.Zero(t, small)
+	s.anchor.BlockNumber = 50_000
+	larger, err := s.windowFor("tx_count", nil, &pb.AddressSet{Addresses: [][]byte{branchAddr(4)}})
+	require.NoError(t, err)
+	require.Equal(t, uint64(minScanWindow), larger)
 	both, err := s.windowFor("tx_count", &pb.PageRequest{PageSize: 100}, &pb.AddressSet{Addresses: [][]byte{branchAddr(1)}}, &pb.AddressSet{Addresses: [][]byte{branchAddr(2)}})
 	require.NoError(t, err)
 	require.Equal(t, uint64(minScanWindow), both)

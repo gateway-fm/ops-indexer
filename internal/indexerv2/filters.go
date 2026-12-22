@@ -184,15 +184,20 @@ func txSourceWhere(f *pb.TransactionFilter) (string, []any) {
 	return w.where()
 }
 
-// minScanWindow is the smallest first window windowFor returns.
-const minScanWindow = 4096
+// minScanWindow is the smallest first window windowFor returns; a set with
+// at most windowMinRows rows reads unwindowed: sorting them all costs less
+// than the statements windows add.
+const (
+	minScanWindow = 4096
+	windowMinRows = 2000
+)
 
 // windowFor sizes the first block window of a page filtered by address sets,
 // from the addresses' stored counts (column of address_stats): about two
 // pages of rows at the set's average density. No index returns an address
 // set's rows in block order, and a page of a busy address must not sort the
-// rows of its whole history; a sparse set, whose rows a page reaches only
-// across most of the history, reads unwindowed (0) in one statement.
+// rows of its whole history; a small set, or a sparse one whose rows a page
+// reaches only across most of the history, reads unwindowed (0).
 func (v *snapshot) windowFor(column string, page *pb.PageRequest, sets ...*pb.AddressSet) (uint64, error) {
 	var addresses []string
 	for _, s := range sets {
@@ -208,7 +213,7 @@ func (v *snapshot) windowFor(column string, page *pb.PageRequest, sets ...*pb.Ad
 		return 0, mapError(v.ctx, e)
 	}
 	low := max(v.history, v.runFloor)
-	if rows <= 0 || v.anchor.BlockNumber < low {
+	if rows <= windowMinRows || v.anchor.BlockNumber < low {
 		return 0, nil
 	}
 	span := v.anchor.BlockNumber - low + 1
