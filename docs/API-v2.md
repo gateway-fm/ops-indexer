@@ -182,9 +182,10 @@ timestamp, whichever is earlier, at most 1,000 after that clipping, and empty
 buckets are zero.
 
 Unfiltered DAY and WEEK buckets come from the stored daily statistics, the
-rows `GetDailyStats` returns: whole UTC days, CURRENT, available for pruned
-days too, and a fixed number of rows per bucket whatever the chain's size.
-The newest day is still growing.
+rows `GetDailyStats` returns: whole UTC days from the one containing the
+start, CURRENT, available for pruned days too, and a fixed number of rows per
+bucket whatever the chain's size. A WEEK bucket that begins before the start
+counts no day before the start's. The newest day is still growing.
 
 Every other history read is an exact SNAPSHOT count. Block timestamps never
 decrease, so the window maps to one contiguous block range, and the

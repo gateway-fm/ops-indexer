@@ -82,7 +82,7 @@ func (s *Service) GetTransactionHistory(ctx context.Context, r *pb.GetTransactio
 	case from > to:
 	case r.Filter == nil && r.Bucket != pb.TimeBucket_TIME_BUCKET_HOUR:
 		consistency = pb.Consistency_CONSISTENCY_CURRENT
-		if counts, e = v.dailyHistory(start(from), to, width, offset); e != nil {
+		if counts, e = v.dailyHistory(from, to, width, offset); e != nil {
 			return nil, e
 		}
 	default:
@@ -176,12 +176,14 @@ func historySQLExact(f *pb.TransactionFilter) bool {
 	return f.AnyParty == nil && f.Destinations == nil && f.TransactionTypes == nil
 }
 
-// dailyHistory sums the stored daily rows from the day starting at first
-// through the day containing to into buckets. A bucket spans whole days, so
-// it reads at most seven rows.
-func (v *snapshot) dailyHistory(first, to, width, offset uint64) (map[uint64]uint64, error) {
+// dailyHistory sums the stored daily rows from the day containing from
+// through the day containing to into buckets: whole days, the first one
+// included, for DAY and WEEK alike, and no day before from's even when its
+// bucket starts earlier. A bucket spans whole days, so it reads at most seven
+// rows.
+func (v *snapshot) dailyHistory(from, to, width, offset uint64) (map[uint64]uint64, error) {
 	day := func(ts uint64) time.Time { return time.Unix(int64(ts/daySeconds*daySeconds), 0).UTC() }
-	rows, e := v.tx.Query(v.ctx, `SELECT date, total_transactions FROM daily_stats WHERE date BETWEEN $1 AND $2`, day(first), day(to))
+	rows, e := v.tx.Query(v.ctx, `SELECT date, total_transactions FROM daily_stats WHERE date BETWEEN $1 AND $2`, day(from), day(to))
 	if e != nil {
 		return nil, countError(v.ctx, e)
 	}

@@ -272,8 +272,10 @@ func TestV2Superset(t *testing.T) {
 		if got, w := history(ctx, t, r), (map[uint64]uint64{1_699_920_000: 7, 1_700_006_400: 9}); !reflect.DeepEqual(got, w) {
 			t.Fatalf("unfiltered daily %v, want %v", got, w)
 		}
+		// The window starts on Tuesday 23:00: WEEK sums the days from that
+		// Tuesday, as DAY does, not Monday's 3 before the window.
 		r.Bucket = indexerv2.TimeBucket_TIME_BUCKET_WEEK
-		if got, w := history(ctx, t, r), (map[uint64]uint64{1_699_833_600: 19}); !reflect.DeepEqual(got, w) {
+		if got, w := history(ctx, t, r), (map[uint64]uint64{1_699_833_600: 16}); !reflect.DeepEqual(got, w) {
 			t.Fatalf("unfiltered weekly %v, want %v", got, w)
 		}
 	})
