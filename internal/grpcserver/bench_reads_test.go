@@ -386,11 +386,15 @@ func BenchmarkReadPaths(b *testing.B) {
 	behind := readAtBlock(head - 40000)
 	transferTx := midTx/25*25 + 3 // carries a log and a token transfer
 	transferBlock := uint64(transferTx/rbTxsPerBlock) + 1
-	internals, err := v2.ListInternalTransactions(ctx, &indexerv2.ListInternalTransactionsRequest{Filter: &indexerv2.InternalFilter{BlockRange: &indexerv2.BlockRange{FromBlock: u64(mid), ToBlock: u64(mid + 10)}}})
-	if err != nil || len(internals.GetInternalTransactions()) == 0 {
-		b.Fatalf("internal calls near block %d: %v", mid, err)
+	// A build whose past ranges time out fails this lookup; only the read
+	// that needs it fails then, not the whole benchmark.
+	internals, internalsErr := v2.ListInternalTransactions(ctx, &indexerv2.ListInternalTransactionsRequest{Filter: &indexerv2.InternalFilter{BlockRange: &indexerv2.BlockRange{FromBlock: u64(mid), ToBlock: u64(mid + 10)}}})
+	var internalTx []byte
+	if internalsErr == nil && len(internals.GetInternalTransactions()) > 0 {
+		internalTx = internals.GetInternalTransactions()[0].GetKey().GetTransactionHash()
+	} else if internalsErr == nil {
+		internalsErr = fmt.Errorf("no internal calls near block %d", mid)
 	}
-	internalTx := internals.GetInternalTransactions()[0].GetKey().GetTransactionHash()
 	oldDay := func() *indexerv2.TimeRange {
 		from := headTS - 6*86400
 		from -= from % 86400
@@ -437,6 +441,9 @@ func BenchmarkReadPaths(b *testing.B) {
 			return nonEmpty(len(r.GetLogs()), e)
 		}},
 		{"v2/past-internals-one-tx", func(c context.Context) error {
+			if internalsErr != nil {
+				return internalsErr
+			}
 			r, e := v2.ListInternalTransactions(c, &indexerv2.ListInternalTransactionsRequest{Filter: &indexerv2.InternalFilter{TransactionHash: internalTx}})
 			return nonEmpty(len(r.GetInternalTransactions()), e)
 		}},
