@@ -211,12 +211,7 @@ func (s *Service) BatchGetTransactions(ctx context.Context, r *pb.BatchGetTransa
 		return nil, e
 	}
 	defer v.close()
-	// The hash key is per partition: find the blocks first, then read there.
-	parentBlocks, e := v.hashBlocks(hs, nil, nil)
-	if e != nil {
-		return nil, e
-	}
-	parents, p, e := v.scan(query{family: "transactions", where: "r.hash=ANY(@1@::text[]) AND r.block_number=ANY(@2@::bigint[])", args: []any{hs, parentBlocks}, pinned: pinned(parentBlocks), retain: true, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}, true)
+	parents, p, e := v.scan(query{family: "transactions", where: "r.hash=ANY(@1@::text[])", args: []any{hs}, anyBlock: true, retain: true, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}, true)
 	if e != nil {
 		return nil, e
 	}

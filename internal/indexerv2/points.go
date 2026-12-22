@@ -144,12 +144,7 @@ func (s *Service) GetTransaction(ctx context.Context, r *pb.GetTransactionReques
 		return nil, e
 	}
 	defer v.close()
-	// The hash key is per partition: find the block first, then read it there.
-	blocks, e := v.hashBlocks([]string{hexString(r.Hash)}, nil, nil)
-	if e != nil {
-		return nil, e
-	}
-	rows, p, e := v.scan(query{family: "transactions", where: "r.hash=@1@ AND r.block_number=ANY(@2@::bigint[])", args: []any{hexString(r.Hash), blocks}, pinned: pinned(blocks), retain: true, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}, true)
+	rows, p, e := v.scan(query{family: "transactions", where: "r.hash=@1@", args: []any{hexString(r.Hash)}, anyBlock: true, retain: true, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}, true)
 	if e != nil {
 		return nil, e
 	}

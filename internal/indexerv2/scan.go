@@ -25,9 +25,15 @@ type query struct {
 	// limited, and merges them: an OR read as one bitmap would collect every
 	// matching row of the whole history before sorting out a page.
 	branches []string
-	// window marks a filter whose rows no index returns in block order (an
-	// address set of more than one address); a page then reads block windows.
-	window bool
+	// window, when not zero, is the first block window of a page read a
+	// window at a time (windowFor sizes it from the addresses' counts).
+	window uint64
+	// anyBlock marks a lookup by transaction hash, a key unique across the
+	// history: the statement carries no block bounds, so its cached plan
+	// reads every partition's hash key (with bounds as parameters it reads
+	// their block indexes instead), and rows outside the range are dropped
+	// here. Only for the transactions family.
+	anyBlock bool
 	// pinned, when not nil, is the complete set of blocks the rows can be in
 	// (a transaction-hash filter resolved by hashBlocks): the scan's block
 	// bounds shrink to their range, which prunes every other partition, and
@@ -169,12 +175,21 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 	args := []any{}
 	add := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
 	historical := q.family != "addresses" && q.family != "balances" && q.family != "holders" && q.family != "deposits" && q.family != "inventory"
-	if historical {
+	if historical && !q.anyBlock {
 		col := "r.block_number"
 		if q.family == "blocks" {
 			col = "r.number"
 		}
-		where = append(where, col+">="+add(int64(from)), col+"<="+add(int64(to)))
+		// Only the bound the scan reads toward is a plain comparison, which
+		// prunes partitions; the other is col+0, which the planner does not
+		// pair with it into a range. A range of two parameters is estimated
+		// at 0.5% of the table, and the cached plan then sorts every row of a
+		// busy address, or reads block indexes in place of a hash key.
+		if q.page.GetOrder() == pb.Order_ORDER_ASCENDING {
+			where = append(where, col+"+0>="+add(int64(from)), col+"<="+add(int64(to)))
+		} else {
+			where = append(where, col+">="+add(int64(from)), col+"+0<="+add(int64(to)))
+		}
 	}
 	if q.family == "holders" {
 		where = append(where, "r.balance>0")
@@ -209,8 +224,8 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 	// ascending), widening it until the page fills or the range ends. A page of
 	// a busy set then sorts the rows of its recent blocks, not of the whole
 	// history.
-	windowed := q.window && !count && historical && q.pinned == nil && q.searchKind == 0 && d.order[0] == "r.block_number"
-	edge, width := to, scanWindowBlocks
+	windowed := q.window > 0 && !count && historical && q.pinned == nil && q.searchKind == 0 && d.order[0] == "r.block_number"
+	edge, width := to, q.window
 	if asc {
 		edge = from
 	}
@@ -254,17 +269,11 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 				a = append(a, v)
 				ps[i] = fmt.Sprintf("$%d", len(a))
 			}
-			op, bound := "<", "<="
+			op := "<"
 			if asc {
-				op, bound = ">", ">="
+				op = ">"
 			}
 			w = append(w, "("+strings.Join(d.order, ",")+")"+op+"("+strings.Join(ps, ",")+")")
-			// The row comparison implies this bound on the leading block
-			// column. Stated on its own, it prunes partitions past the key and
-			// reaches the joined blocks, which the row comparison does not.
-			if historical && (d.order[0] == "r.block_number" || d.order[0] == "r.number") {
-				w = append(w, d.order[0]+bound+ps[0])
-			}
 		}
 		if len(w) == 0 {
 			w = []string{"TRUE"}
@@ -284,29 +293,7 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 			}
 			source = strings.Join(parts, " UNION ")
 		}
-		join := d.join
-		if join != "" && windowed {
-			// The same block bounds on the joined blocks, so a window prunes
-			// the partitions of blocks too.
-			lo, hi := from, to
-			if asc {
-				hi = edge
-			} else {
-				lo = edge
-			}
-			if kv != nil {
-				if n, ok := kv[0].(int64); ok && n >= 0 {
-					if asc {
-						lo = max(lo, uint64(n))
-					} else {
-						hi = min(hi, uint64(n))
-					}
-				}
-			}
-			a = append(a, int64(lo), int64(hi))
-			join += fmt.Sprintf(" AND b.number BETWEEN $%d AND $%d", len(a)-1, len(a))
-		}
-		return "SELECT " + d.columns + " FROM (" + source + ") r " + join + order, a
+		return "SELECT " + d.columns + " FROM (" + source + ") r " + d.join + order, a
 	}
 	size := q.page.GetPageSize()
 	if size == 0 {
@@ -358,6 +345,11 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 			m, key, e := rowFact(rows, q.family)
 			if e != nil {
 				return read, true, e
+			}
+			if q.anyBlock {
+				if t, ok := m.(*pb.Transaction); ok && (t.GetKey().GetBlockNumber() < from || t.GetKey().GetBlockNumber() > to) {
+					continue
+				}
 			}
 			read++
 			scanned++
@@ -426,9 +418,6 @@ func (s *snapshot) scan(q query, count bool) ([]proto.Message, *pb.PageInfo, err
 	return found, p, nil
 }
 
-// scanWindowBlocks is the first block window of a windowed scan.
-var scanWindowBlocks uint64 = 1 << 14
-
 // scanFirstBatch and scanMaxBatch bound the keyset batches of a page whose
 // predicates are partly checked in Go.
 const (
@@ -437,12 +426,3 @@ const (
 )
 
 func failureCount() error { return failure(codes.ResourceExhausted, "COUNT_BUDGET_EXCEEDED") }
-
-// pinned returns blocks as a query.pinned value: never nil, so an empty set
-// still pins the scan to no block.
-func pinned(blocks []int64) []int64 {
-	if blocks == nil {
-		return []int64{}
-	}
-	return blocks
-}

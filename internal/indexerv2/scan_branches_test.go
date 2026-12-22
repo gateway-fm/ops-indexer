@@ -148,10 +148,7 @@ func TestScanBranchesReturnTheSamePages(t *testing.T) {
 
 func assertSamePages(t *testing.T, pool *pgxpool.Pool, ref, got query) {
 	t.Helper()
-	defer func(w uint64) { scanWindowBlocks = w }(scanWindowBlocks)
 	for _, order := range []pb.Order{pb.Order_ORDER_DESCENDING, pb.Order_ORDER_ASCENDING} {
-		// The reference reads the whole range in one window.
-		scanWindowBlocks = 1 << 20
 		want := pageAll(t, pool, ref, 100, order)
 		require.NotEmpty(t, want, "the reference matched nothing")
 		seen := map[string]bool{}
@@ -161,8 +158,8 @@ func assertSamePages(t *testing.T, pool *pgxpool.Pool, ref, got query) {
 		}
 		// In one window, and in windows of 1 and 7 blocks that double, so
 		// pages start, continue and end inside and across windows.
-		for _, window := range []uint64{1 << 20, 1, 7} {
-			got.window, scanWindowBlocks = true, window
+		for _, window := range []uint64{0, 1, 7} {
+			got.window = window
 			for _, size := range []int32{1, 7, 100} {
 				require.Equal(t, want, pageAll(t, pool, got, size, order), "order %v, page size %d, window %d", order, size, window)
 			}
@@ -242,4 +239,32 @@ func TestHashBlocksMatchesOneStatement(t *testing.T) {
 			require.ElementsMatch(t, want, got, "window %d, %s", window, c.name)
 		}
 	}
+}
+
+// windowFor reads a busy address set in block windows sized for about two
+// pages at its density, and a sparse one in one statement.
+func TestWindowForSizesFromStoredCounts(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	_, err := pool.Exec(ctx, `INSERT INTO address_stats(address, tx_count) VALUES ($1, 300000), ($2, 10)`, hexString(branchAddr(1)), hexString(branchAddr(2)))
+	require.NoError(t, err)
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	s := &snapshot{ctx: ctx, tx: tx, cleanup: func() {}, cancel: func() {}, anchor: &pb.ReadAt{BlockNumber: 1_000_000}}
+	busy, err := s.windowFor("tx_count", nil, nil, &pb.AddressSet{Addresses: [][]byte{branchAddr(1)}}, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(minScanWindow), busy, "a page of 26 rows at 0.3 per block needs about 173 blocks; the floor is the minimum window")
+	sparse, err := s.windowFor("tx_count", nil, &pb.AddressSet{Addresses: [][]byte{branchAddr(2)}})
+	require.NoError(t, err)
+	require.Zero(t, sparse)
+	unknown, err := s.windowFor("tx_count", nil, &pb.AddressSet{Addresses: [][]byte{branchAddr(5)}})
+	require.NoError(t, err)
+	require.Zero(t, unknown)
+	none, err := s.windowFor("tx_count", nil, nil, nil)
+	require.NoError(t, err)
+	require.Zero(t, none)
+	both, err := s.windowFor("tx_count", &pb.PageRequest{PageSize: 100}, &pb.AddressSet{Addresses: [][]byte{branchAddr(1)}}, &pb.AddressSet{Addresses: [][]byte{branchAddr(2)}})
+	require.NoError(t, err)
+	require.Equal(t, uint64(minScanWindow), both)
 }

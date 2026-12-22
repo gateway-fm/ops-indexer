@@ -184,21 +184,44 @@ func txSourceWhere(f *pb.TransactionFilter) (string, []any) {
 	return w.where()
 }
 
-// addressSets reports whether any of the sets holds windowedSetSize addresses
-// or more. No index returns a set's rows in block order, so a page sorts the
-// rows it reads; a large set reads block windows (query.window) so it sorts
-// only recent rows. A small set has few rows, and windows would only add
-// statements.
-func addressSets(sets ...*pb.AddressSet) bool {
+// minScanWindow is the smallest first window windowFor returns.
+const minScanWindow = 4096
+
+// windowFor sizes the first block window of a page filtered by address sets,
+// from the addresses' stored counts (column of address_stats): about two
+// pages of rows at the set's average density. No index returns an address
+// set's rows in block order, and a page of a busy address must not sort the
+// rows of its whole history; a sparse set, whose rows a page reaches only
+// across most of the history, reads unwindowed (0) in one statement.
+func (v *snapshot) windowFor(column string, page *pb.PageRequest, sets ...*pb.AddressSet) (uint64, error) {
+	var addresses []string
 	for _, s := range sets {
-		if len(s.GetAddresses()) >= windowedSetSize {
-			return true
+		if s != nil {
+			addresses = append(addresses, addressTexts(s)...)
 		}
 	}
-	return false
+	if len(addresses) == 0 {
+		return 0, nil
+	}
+	var rows int64
+	if e := v.tx.QueryRow(v.ctx, `SELECT COALESCE(sum(`+column+`),0)::bigint FROM address_stats WHERE address=ANY($1::text[])`, addresses).Scan(&rows); e != nil {
+		return 0, mapError(v.ctx, e)
+	}
+	low := max(v.history, v.runFloor)
+	if rows <= 0 || v.anchor.BlockNumber < low {
+		return 0, nil
+	}
+	span := v.anchor.BlockNumber - low + 1
+	size := uint64(25)
+	if n := page.GetPageSize(); n > 0 {
+		size = min(uint64(n), 100)
+	}
+	w := 2 * (size + 1) * span / uint64(rows)
+	if w >= span/2 {
+		return 0, nil
+	}
+	return max(w, minScanWindow), nil
 }
-
-const windowedSetSize = 32
 
 // scanAddresses is col=ANY(set), or col=value for a single address: with an
 // equality the (col, block_number) index reads in block order, so a page stops

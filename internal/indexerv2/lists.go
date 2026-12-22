@@ -61,7 +61,9 @@ func (s *Service) ListTransactions(ctx context.Context, r *pb.ListTransactionsRe
 		return nil, e
 	}
 	q.where, q.branches, q.args, q.pinned = source.where, source.branches, source.args, source.pinned
-	q.window = addressSets(r.GetFilter().GetAnyParty(), r.GetFilter().GetFrom(), r.GetFilter().GetTo(), r.GetFilter().GetMatchAny().GetFrom(), r.GetFilter().GetMatchAny().GetTo())
+	if q.window, e = v.windowFor("tx_count", r.Page, r.GetFilter().GetAnyParty(), r.GetFilter().GetFrom(), r.GetFilter().GetTo(), r.GetFilter().GetMatchAny().GetFrom(), r.GetFilter().GetMatchAny().GetTo()); e != nil {
+		return nil, e
+	}
 	rows, p, e := v.scan(q, false)
 	if e != nil {
 		return nil, e
@@ -120,7 +122,9 @@ func (s *Service) ListTokenTransfers(ctx context.Context, r *pb.ListTokenTransfe
 	q := query{family: "transfers", page: r.Page, blocks: r.GetFilter().GetBlockRange(), times: nil, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}
 	q.match = func(m proto.Message) bool { return matchesTransfer(r.Filter, m.(*pb.TokenTransfer)) }
 	q.where, q.branches, q.args = transferSourceQuery(r.Filter)
-	q.window = addressSets(r.GetFilter().GetAnyParty(), r.GetFilter().GetFrom(), r.GetFilter().GetTo(), r.GetFilter().GetTokens())
+	if q.window, e = v.windowFor("token_transfer_count", r.Page, r.GetFilter().GetAnyParty(), r.GetFilter().GetFrom(), r.GetFilter().GetTo()); e != nil {
+		return nil, e
+	}
 	rows, p, e := v.scan(q, false)
 	if e != nil {
 		return nil, e
@@ -149,7 +153,9 @@ func (s *Service) ListInternalTransactions(ctx context.Context, r *pb.ListIntern
 	q := query{family: "internals", page: r.Page, blocks: r.GetFilter().GetBlockRange(), times: nil, consistency: pb.Consistency_CONSISTENCY_SNAPSHOT}
 	q.match = func(m proto.Message) bool { return matchesInternal(r.Filter, m.(*pb.InternalTransaction)) }
 	q.where, q.branches, q.args = internalSourceQuery(r.GetFilter())
-	q.window = addressSets(r.GetFilter().GetAnyParty())
+	if q.window, e = v.windowFor("internal_tx_count", r.Page, r.GetFilter().GetAnyParty()); e != nil {
+		return nil, e
+	}
 	rows, p, e := v.scan(q, false)
 	if e != nil {
 		return nil, e
