@@ -372,6 +372,31 @@ mistake: a lookup key that does not match what `seed()` writes, which fails sile
 
 When adding a read benchmark, assert it returns a row before trusting its timing.
 
+### V1 and V2 reads as the history grows
+
+`BenchmarkReadPaths` (`internal/grpcserver`) times the reads consumers make, V1 and V2
+side by side, through the gRPC server over loopback. It reports p50 and p99 per read and
+fails a read that returns no rows. It answers one question: does a page get slower as
+the history grows? A read whose latency tracks the history size is a defect.
+
+It reads a database seeded by `TestReadBenchSeed` (`internal/db`). The seed writes a
+history partitioned like a long-running deployment: 30,000-block partitions created
+before any row, three transactions per block, token transfers with their Transfer logs,
+internal calls, OP deposits, and one address sending 2% of the transactions. Seed each
+scale point into a new database, so the newest block lands about now:
+
+```bash
+createdb readbench
+READ_BENCH_DATABASE_URL='postgres://…/readbench?sslmode=disable' READ_BENCH_TXS=1000000 \
+  go test ./internal/db -run '^TestReadBenchSeed$' -v -timeout 60m
+READ_BENCH_DATABASE_URL='postgres://…/readbench?sslmode=disable' \
+  go test ./internal/grpcserver -run '^$' -bench ReadPaths -benchtime 100x -timeout 60m
+```
+
+`READ_BENCH_ONLY=v2/feed` runs only the reads whose name contains it. Compare scale
+points with the same partition size: what grows is the number of partitions, which is
+what a deployment's history adds.
+
 ## Keeping the harness honest
 
 `TestBenchmarkHarnessMeasuresRealWork` exists because a benchmark has no oracle. A test
